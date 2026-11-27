@@ -213,7 +213,7 @@ services:
     volumes:
       - ${SFTPGO_DATA}:/var/lib/sftpgo
     ports:
-      - "127.0.0.1:8082:8080"
+      - ${SFTPGO_WEB_BIND:-127.0.0.1:8082}:8080
       - "127.0.0.1:8090:8090"
       - ${SFTPGO_SFTP_BIND:-127.0.0.1:2022}:2022
     healthcheck:
@@ -768,6 +768,7 @@ SFTPGO_DB_PASSWORD=$(gen_pass)
 SFTPGO_DB_ROOT_PASSWORD=$(gen_pass)
 SFTPGO_ADMIN_USER=admin
 SFTPGO_SFTP_BIND=127.0.0.1:2022
+SFTPGO_WEB_BIND=127.0.0.1:8082
 SFTPGO_DATA=/opt/homeserver/sftpgo
 SYNCTHING_GUI_AUTH=admin:$(gen_pass)
 SYNCTHING_GUI_BIND=127.0.0.1:8384

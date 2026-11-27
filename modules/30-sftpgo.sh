@@ -33,12 +33,15 @@ install_sftpgo() {
           sftp_ext="false" webdav="false" \
           tls_mode="${SFTPGO_TLS_MODE:-direct}" \
           SUB_WEBDAV="${SUB_WEBDAV:-webdav.$DOMAIN}"
+    local web_bind="${SFTPGO_WEB_BIND:-127.0.0.1:8082}" web_port="${web_bind##*:}"
+    [[ "$web_port" =~ ^[0-9]+$ ]] || web_port="8082"
     [[ "${tls_mode}" != "xray" ]] && tls_mode="direct"
     [[ "${SFTPGO_SFTP_BIND:-127.0.0.1:2022}" != "127.0.0.1:2022" ]] && sftp_ext="true"
 
     # SUB_* храним полными доменами; на вход просим только имя поддомена.
-    local sub_files_in="${SUB_FILES%.$DOMAIN}"
-    [[ "$sub_files_in" == "$SUB_FILES" || -z "$sub_files_in" ]] && sub_files_in="files"
+    local sub_files_in="${SUB_FILES:-}"
+    sub_files_in="${sub_files_in%.$DOMAIN}"
+    [[ -z "$sub_files_in" ]] && sub_files_in="files"
     while true; do
         sub_files_in="$(ask "Поддомен веб-клиента (только имя; домен .${DOMAIN} добавится сам)" "$sub_files_in")"
         [[ "$sub_files_in" != *.* ]] && break
@@ -59,22 +62,25 @@ install_sftpgo() {
         local admin_hint_ip="${PUBLIC_IP:-}"
         [[ -z "$admin_hint_ip" ]] && admin_hint_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
         [[ -z "$admin_hint_ip" ]] && admin_hint_ip="<IP сервера>"
-        local admin_hint="ssh -p <порт> -i <ключ> -N -L 8080:127.0.0.1:8082 $admin_hint_user@$admin_hint_ip"
+        local admin_hint_port="22"
+        command -v get_ssh_port >/dev/null 2>&1 && admin_hint_port="$(get_ssh_port)"
+        local admin_hint="ssh -p $admin_hint_port -i <ключ> -N -L 8080:127.0.0.1:$web_port $admin_hint_user@$admin_hint_ip"
         clear
         cat <<SUM
 ${c_mag} --- Настройки SFTPGo ---${c_off}   Статус: $st
   ${c_txt}Админка: $admin_hint${c_off}
   ${c_txt}        затем http://localhost:8080/web/admin${c_off}
   ${c_num}1.${c_off} ${c_txt}Папка данных: $sftpdata${c_off}
-  ${c_num}2.${c_off} ${c_txt}Веб-клиент: https://$SUB_FILES${c_off}
-  ${c_num}3.${c_off} ${c_txt}Админ: $admin_user${c_off}
-  ${c_num}4.${c_off} ${c_txt}Пользователь облака: $cloud_descr${c_off}
-  ${c_num}5.${c_off} ${c_txt}SFTP наружу: $sftp_descr${c_off}
-  ${c_num}6.${c_off} ${c_txt}WebDAV через nginx: $webdav_descr${c_off}
-  ${c_num}7.${c_off} ${c_txt}Маршрут домена: $tls_descr${c_off}
-  ${c_num}8.${c_off} ${c_txt}Логи${c_off}
-  ${c_num}9.${c_off} ${c_txt}Установить / Применить${c_off}
-  ${c_num}10.${c_off} ${c_txt}Удалить${c_off}
+  ${c_num}2.${c_off} ${c_txt}Порт веб-интерфейса (loopback): $web_port${c_off}
+  ${c_num}3.${c_off} ${c_txt}Веб-клиент: https://$SUB_FILES${c_off}
+  ${c_num}4.${c_off} ${c_txt}Админ: $admin_user${c_off}
+  ${c_num}5.${c_off} ${c_txt}Пользователь облака: $cloud_descr${c_off}
+  ${c_num}6.${c_off} ${c_txt}SFTP наружу: $sftp_descr${c_off}
+  ${c_num}7.${c_off} ${c_txt}WebDAV через nginx: $webdav_descr${c_off}
+  ${c_num}8.${c_off} ${c_txt}Маршрут домена: $tls_descr${c_off}
+  ${c_num}9.${c_off} ${c_txt}Логи${c_off}
+  ${c_num}10.${c_off} ${c_txt}Установить / Применить${c_off}
+  ${c_num}11.${c_off} ${c_txt}Удалить${c_off}
   ${c_num}0.${c_off} ${c_txt}Назад (без установки)${c_off}
 SUM
         read -rp "$(_t PROMPT_SETTINGS)" c || true
@@ -85,21 +91,29 @@ SUM
                     warn "$sftpdata находится на корневом разделе."
                     ask_yn "Продолжить?" || true
                 fi ;;
-            2) local sub_in="${SUB_FILES%.$DOMAIN}"
-                [[ "$sub_in" == "$SUB_FILES" || -z "$sub_in" ]] && sub_in="files"
+            2)
+                local wp; wp="$(ask "Порт веб-интерфейса на 127.0.0.1 (веб-клиент и админка)" "$web_port")"
+                if [[ "$wp" =~ ^[0-9]+$ && "$wp" -ge 1 && "$wp" -le 65535 ]]; then
+                    web_port="$wp"
+                else
+                    warn "некорректный порт — оставляю $web_port"
+                fi ;;
+            3) local sub_in="${SUB_FILES:-}"
+                sub_in="${sub_in%.$DOMAIN}"
+                [[ -z "$sub_in" ]] && sub_in="files"
                 while true; do
                     sub_in="$(ask "Поддомен веб-клиента (только имя; домен .${DOMAIN} добавится сам)" "$sub_in")"
                     [[ "$sub_in" != *.* ]] && break
                     warn "Введите только имя поддомена без точек (например: files) — домен добавится автоматически"
                 done
                 SUB_FILES="${sub_in}.${DOMAIN}"; update_env SUB_FILES "$SUB_FILES"; dns_hint "$SUB_FILES" ;;
-            3)
+            4)
                 admin_user="$(ask "Логин админа" "$admin_user")"; update_env SFTPGO_ADMIN_USER "$admin_user"
                 if ask_yn "Сгенерировать новый пароль админа?"; then
                     SFTPGO_ADMIN_PASSWORD="$(gen_pass)"; update_env SFTPGO_ADMIN_PASSWORD "$SFTPGO_ADMIN_PASSWORD"
                     log "Новый пароль: $SFTPGO_ADMIN_PASSWORD (на свежем сервере применится сразу; на работающем смените в админке)"
                 fi ;;
-            4)
+            5)
                 if [[ -n "$cloud_user" ]]; then cloud_user=""
                 else
                     cloud_user="$(ask "Логин пользователя облака" "cloud")"
@@ -111,8 +125,8 @@ SUM
                     log "Пароль '$cloud_user': $cloud_pass"
                     cloud_quota="$(ask "Квота, МБ (0 — без ограничений)" "0")"
                 fi ;;
-            5) [[ "$sftp_ext" == "true" ]] && sftp_ext="false" || sftp_ext="true" ;;
-            6)
+            6) [[ "$sftp_ext" == "true" ]] && sftp_ext="false" || sftp_ext="true" ;;
+            7)
                 if [[ "$webdav" == "true" ]]; then webdav="false"
                 else
                     webdav="true"
@@ -126,7 +140,7 @@ SUM
                     SUB_WEBDAV="${sub_w_in}.${DOMAIN}"; update_env SUB_WEBDAV "$SUB_WEBDAV"
                     dns_hint "$SUB_WEBDAV"
                 fi ;;
-            7)
+            8)
                 if [[ "$tls_mode" == "xray" ]]; then tls_mode="direct"
                 else
                     tls_mode="xray"
@@ -138,9 +152,9 @@ SUM
                     echo "${c_txt}Требование к скрипту xray: inbound 7443 с dest: 127.0.0.1:8443 (настраивается там).${c_off}"
                     ask_yn "Продолжить?" || tls_mode="direct"
                 fi ;;
-            8) logs_menu sftpgo sftpgo-db ;;
-            9) break ;;
-            10) remove_sftpgo; return 0 ;;
+            9) logs_menu sftpgo sftpgo-db ;;
+            10) break ;;
+            11) remove_sftpgo; return 0 ;;
             0) return 0 ;;
             *) warn "нет такого пункта" ;;
         esac
@@ -151,9 +165,12 @@ SUM
     chmod 0777 "$sftpdata"
     log "Папка данных: $sftpdata (права 0777 — не только root)"
     update_env SFTPGO_DATA "$sftpdata"
+    update_env SFTPGO_WEB_BIND "127.0.0.1:$web_port"
     local new_sftp_bind="$([[ "$sftp_ext" == "true" ]] && echo 0.0.0.0:2022 || echo 127.0.0.1:2022)"
     local old_sftp_bind="${SFTPGO_SFTP_BIND:-127.0.0.1:2022}"
+    local old_web_bind="$web_bind"
     update_env SFTPGO_SFTP_BIND "$new_sftp_bind"
+    web_bind="127.0.0.1:$web_port"
 
     # Открываем порт SFTP в UFW если SFTP наружу
     if [[ "$sftp_ext" == "true" ]]; then
@@ -170,8 +187,8 @@ SUM
     local need_recreate="false"
     if docker compose ps -q sftpgo 2>/dev/null | grep -q .; then
         # Контейнер уже существует, проверяем нужно ли пересоздание
-        if [[ "$old_sftp_bind" != "$new_sftp_bind" ]]; then
-            log "Обнаружено изменение SFTP_BIND ($old_sftp_bind -> $new_sftp_bind) — пересоздаю контейнер"
+        if [[ "$old_sftp_bind" != "$new_sftp_bind" || "$old_web_bind" != "$web_bind" ]]; then
+            log "Обнаружено изменение портов ($old_sftp_bind -> $new_sftp_bind, $old_web_bind -> $web_bind) — пересоздаю контейнер"
             need_recreate="true"
         fi
     fi
@@ -187,7 +204,7 @@ SUM
     log "Ожидание готовности SFTPGo..."
     local sftpgo_ready="false"
     for i in {1..15}; do
-        if curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8082/healthz 2>/dev/null | grep -q "200"; then
+        if curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$web_port/healthz 2>/dev/null | grep -q "200"; then
             sftpgo_ready="true"
             log "SFTPGo готов (попытка $i/15)"
             break
@@ -203,7 +220,7 @@ SUM
     if [[ -n "$cloud_user" ]]; then
         local code
         code=$(curl -s -o /dev/null -w '%{http_code}' -u "$admin_user:$SFTPGO_ADMIN_PASSWORD" -X POST \
-            http://127.0.0.1:8082/api/v2/users -H 'Content-Type: application/json' \
+            http://127.0.0.1:$web_port/api/v2/users -H 'Content-Type: application/json' \
             -d "{\"username\":\"$cloud_user\",\"password\":\"$cloud_pass\",\"status\":1,\"permissions\":[\"*\"],\"quota_size\":$((cloud_quota*1024*1024))}")
         case "$code" in
             201) log "Пользователь '$cloud_user' создан (квота $cloud_quota МБ)." ;;
@@ -225,7 +242,7 @@ SUM
     client_max_body_size 0;
     location /web/admin { return 403; }
     location / {
-        proxy_pass http://127.0.0.1:8082;
+        proxy_pass http://127.0.0.1:$web_port;
         include $CONFIG_ROOT/config/nginx/proxy_common.conf;
     }
 }"
@@ -253,7 +270,13 @@ SUM
     fi
 
     # Формируем параметры подключения
-    local admin_cmd="ssh -p <порт> -i <ключ> -N -L 8080:127.0.0.1:8082 user@${PUBLIC_IP:-<IP сервера>}"
+    local admin_ssh_port="22"
+    command -v get_ssh_port >/dev/null 2>&1 && admin_ssh_port="$(get_ssh_port)"
+    local admin_user_hint="${SUDO_USER:-$USER}"
+    local admin_ip="${PUBLIC_IP:-}"
+    [[ -z "$admin_ip" ]] && admin_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    [[ -z "$admin_ip" ]] && admin_ip="<IP сервера>"
+    local admin_cmd="ssh -p $admin_ssh_port -i <ключ> -N -L 8080:127.0.0.1:$web_port $admin_user_hint@$admin_ip"
     local -a conn_params=(
         "Веб-клиент: https://$SUB_FILES"
         "Админка: $admin_cmd"
@@ -353,6 +376,7 @@ remove_sftpgo() {
     update_env SFTPGO_ADMIN_PASSWORD ""
     update_env SFTPGO_TLS_MODE ""
     update_env SFTPGO_SFTP_BIND ""
+    update_env SFTPGO_WEB_BIND ""
     log "SFTPGo удалён"
     read -rp "Enter — продолжить " _ || true
 }

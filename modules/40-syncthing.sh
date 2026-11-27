@@ -27,6 +27,8 @@ install_syncthing() {
     # local: только SSH-туннель; public: сайт на nginx:8443 (TLS на nginx);
     # proxy: SNI-маршрут stream -> промежуточный прокси на loopback (TLS на прокси)
     local proxy_port="${SYNCTHING_PROXY_PORT:-7443}"
+    local gui_port="${SYNCTHING_GUI_BIND##*:}"
+    [[ "$gui_port" =~ ^[0-9]+$ ]] || gui_port="8384"
     if [[ -f "$CONFIG_ROOT/config/nginx/stream.d/61-sync-proxy.conf" ]]; then
         gui_mode="proxy"
     elif [[ -n "${SUB_SYNC:-}" ]]; then
@@ -45,9 +47,10 @@ ${c_mag} --- Настройки Syncthing ---${c_off}
   ${c_num}3.${c_off} ${c_txt}Имя устройства: $devname${c_off}
   ${c_num}4.${c_off} ${c_txt}Папка синхронизации по умолчанию: $syncdir${c_off}
   ${c_num}5.${c_off} ${c_txt}Интервал пересборки папки: ${rescan} с${c_off}
-  ${c_num}6.${c_off} ${c_txt}Логи${c_off}
-  ${c_num}7.${c_off} ${c_txt}Установить${c_off}
-  ${c_num}8.${c_off} ${c_txt}Удалить${c_off}
+  ${c_num}6.${c_off} ${c_txt}Порт GUI (loopback): $gui_port${c_off}
+  ${c_num}7.${c_off} ${c_txt}Логи${c_off}
+  ${c_num}8.${c_off} ${c_txt}Установить${c_off}
+  ${c_num}9.${c_off} ${c_txt}Удалить${c_off}
   ${c_num}0.${c_off} ${c_txt}Назад${c_off}
 SUM
         read -rp "$(_t PROMPT_SETTINGS)" c || true
@@ -86,16 +89,23 @@ SUM
                 echo "${c_txt}3600 — раз в час (дефолт); значения ниже — чаще сканирование и больше CPU на больших папках.${c_off}"
                 local rs; rs="$(ask "Интервал, секунд" "$rescan")"
                 [[ "$rs" =~ ^[0-9]+$ ]] && rescan="$rs" || warn "нужно число — оставляю $rescan" ;;
-            6) logs_menu syncthing ;;
-            7) break ;;
-            8) remove_syncthing; return 0 ;;
+            6)
+                local gp; gp="$(ask "Порт GUI на 127.0.0.1 (dest для промежуточного прокси)" "$gui_port")"
+                if [[ "$gp" =~ ^[0-9]+$ && "$gp" -ge 1 && "$gp" -le 65535 ]]; then
+                    gui_port="$gp"
+                else
+                    warn "некорректный порт — оставляю $gui_port"
+                fi ;;
+            7) logs_menu syncthing ;;
+            8) break ;;
+            9) remove_syncthing; return 0 ;;
             0) return 0 ;;
             *) warn "нет такого пункта" ;;
         esac
     done
 
     update_env SYNCTHING_GUI_AUTH "$gui_user:$gui_pass"
-    update_env SYNCTHING_GUI_BIND "127.0.0.1:8384"
+    update_env SYNCTHING_GUI_BIND "127.0.0.1:$gui_port"
     update_env SYNCTHING_SYNC_DIR "$syncdir"; update_env SYNCTHING_RESCAN "$rescan"
     mkdir -p "$syncdir" "$DATA_DIR/syncthing"
     chown -R 1000:1000 "$syncdir" "$DATA_DIR/syncthing" 2>/dev/null || true
@@ -125,18 +135,18 @@ SUM
         # Ждём готовности API (до 20 секунд)
         log "Ожидание готовности API Syncthing..."
         for i in {1..10}; do
-            if curl -s -m 2 -H "X-API-Key: $key" http://127.0.0.1:8384/rest/system/version >/dev/null 2>&1; then
+            if curl -s -m 2 -H "X-API-Key: $key" http://127.0.0.1:$gui_port/rest/system/version >/dev/null 2>&1; then
                 log "API готов (попытка $i/10)"
                 break
             fi
             sleep 2
         done
 
-        devid=$(curl -s -m 5 -H "X-API-Key: $key" http://127.0.0.1:8384/rest/config/devices \
+        devid=$(curl -s -m 5 -H "X-API-Key: $key" http://127.0.0.1:$gui_port/rest/config/devices \
                 | grep -oE '[A-Z0-9]{7}(-[A-Z0-9]{7}){7}' | head -1)
         if [[ -n "$devid" ]]; then
             curl -s -m 5 -o /dev/null -X PATCH -H "X-API-Key: $key" -H 'Content-Type: application/json' \
-                "http://127.0.0.1:8384/rest/config/devices/$devid" -d "{\"name\":\"$devname\"}" \
+                "http://127.0.0.1:$gui_port/rest/config/devices/$devid" -d "{\"name\":\"$devname\"}" \
                 && log "Имя устройства: $devname" || warn "Имя устройства не применилось — задайте в GUI."
         else
             warn "Device ID не получен — имя задайте в GUI."
@@ -150,9 +160,9 @@ SUM
         while IFS= read -r fid; do
             [[ -z "$fid" ]] && continue
             curl -s -m 5 -o /dev/null -X PATCH -H "X-API-Key: $key" -H 'Content-Type: application/json' \
-                "http://127.0.0.1:8384/rest/config/folders/$fid" -d "{\"rescanIntervalS\":$rescan}" \
+                "http://127.0.0.1:$gui_port/rest/config/folders/$fid" -d "{\"rescanIntervalS\":$rescan}" \
                 || warn "не удалось применить интервал к папке '$fid' — задайте в GUI (Folder -> Advanced)"
-        done < <(curl -s -m 5 -H "X-API-Key: $key" http://127.0.0.1:8384/rest/config/folders \
+        done < <(curl -s -m 5 -H "X-API-Key: $key" http://127.0.0.1:$gui_port/rest/config/folders \
                  | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]+"' | sed -E 's/.*"id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
     fi
 
@@ -169,14 +179,14 @@ SUM
     ssl_certificate     $CONFIG_ROOT/config/nginx/certs/fullchain.pem;
     ssl_certificate_key $CONFIG_ROOT/config/nginx/certs/privkey.pem;
     location / {
-        proxy_pass http://127.0.0.1:8384;
+        proxy_pass http://127.0.0.1:$gui_port;
         include $CONFIG_ROOT/config/nginx/proxy_common.conf;
     }
 }"
     elif [[ "$gui_mode" == "proxy" ]]; then
         rm -f "$CONFIG_ROOT/config/nginx/conf.d/60-sync.conf"
         # SNI-маршрут stream: sync.$DOMAIN -> промежуточный прокси на loopback
-        # (TLS терминируется на прокси; прокси передаёт plain HTTP на 127.0.0.1:8384)
+        # (TLS терминируется на прокси; прокси передаёт plain HTTP на 127.0.0.1:$gui_port)
         printf 'upstream stream_syncthing { server 127.0.0.1:%s; }\n' "$proxy_port" > "$proxy_conf"
         sed -i "/stream_syncthing;/d" "$map_file" 2>/dev/null || true
         sed -i "s|^    default web_tls;|    $SUB_SYNC stream_syncthing;\n    default web_tls;|" "$map_file"
@@ -191,9 +201,13 @@ SUM
     local gui_via="публичный доступ"
     [[ "$gui_mode" == "proxy" ]] && gui_via="через промежуточный прокси 127.0.0.1:$proxy_port"
     if [[ "$gui_mode" != "local" ]]; then
+        local dest_lines=()
+        [[ "$gui_mode" == "proxy" ]] && dest_lines+=("  dest промежуточного прокси (куда слать трафик): 127.0.0.1:$gui_port")
         show_connection_info "Syncthing" \
             "GUI ($gui_via):" \
             "  URL: https://$SUB_SYNC" \
+            "  GUI слушает на хосте: 127.0.0.1:$gui_port" \
+            "${dest_lines[@]}" \
             "  Логин: $gui_user" \
             "  Пароль: $gui_pass" \
             "" \
@@ -212,14 +226,16 @@ SUM
 
         log_connection_params "Syncthing" \
             "GUI URL: https://$SUB_SYNC" \
+            "GUI на хосте: 127.0.0.1:$gui_port" \
+            "${dest_lines[@]}" \
             "Логин: $gui_user" \
             "Пароль: $gui_pass" \
             "Папка: $syncdir"
     else
         show_connection_info "Syncthing" \
             "GUI (через SSH-туннель):" \
-            "  Команда:  ssh -L 8384:localhost:8384 ${SUDO_USER:-user}@$DOMAIN" \
-            "  Затем в браузере: http://localhost:8384" \
+            "  Команда:  ssh -L $gui_port:localhost:$gui_port ${SUDO_USER:-user}@$DOMAIN" \
+            "  Затем в браузере: http://localhost:$gui_port" \
             "  Логин: $gui_user" \
             "  Пароль: $gui_pass" \
             "" \
@@ -237,7 +253,7 @@ SUM
             "  3. Выберите папку для синхронизации"
 
         log_connection_params "Syncthing" \
-            "GUI: ssh -L 8384:localhost:8384 user@$DOMAIN -> http://localhost:8384" \
+            "GUI: ssh -L $gui_port:localhost:$gui_port user@$DOMAIN -> http://localhost:$gui_port" \
             "Логин: $gui_user" \
             "Пароль: $gui_pass" \
             "Папка: $syncdir"
