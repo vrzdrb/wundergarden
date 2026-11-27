@@ -1096,9 +1096,14 @@ maxretry = $maxretry_input
 enabled = true
 port = $ports_input
 filter = sshd
-logpath = /var/log/auth.log
 maxretry = $maxretry_input
 JAIL_EOF
+                if [[ -f /var/log/auth.log ]]; then
+                    printf 'logpath = /var/log/auth.log\n' >> "$jail_file"
+                else
+                    printf 'backend = systemd\n' >> "$jail_file"
+                    log "Файл /var/log/auth.log не найден — используется backend = systemd"
+                fi
                 systemctl enable fail2ban
                 systemctl restart fail2ban
                 log "Fail2ban установлен и настроен на порты: $ports_input"
