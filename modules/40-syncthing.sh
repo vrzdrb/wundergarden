@@ -23,9 +23,10 @@ install_syncthing() {
           devname="$(hostname)" syncdir="${SYNCTHING_SYNC_DIR:-$CONFIG_ROOT/data/syncthing/sync}" SUB_SYNC="${SUB_SYNC:-sync.$DOMAIN}" \
           rescan="${SYNCTHING_RESCAN:-3600}"
     gui_pass="${gui_user#*:}"; gui_user="${gui_user%%:*}"
-    # GUI слушает только loopback; единственный слой авторизации — STGUIAUTH.
+    # GUI слушает только loopback и отдаёт plain HTTP; авторизация — STGUIAUTH.
     # local: только SSH-туннель; public: сайт на nginx:8443 (TLS на nginx);
-    # proxy: SNI-маршрут stream -> промежуточный прокси на loopback (TLS на прокси)
+    # proxy: SNI-маршрут stream -> xray REALITY (VLESS терминирует xray;
+    # браузеров xray пробрасывает в dest 127.0.0.1:8443 — тот же сайт nginx)
     local proxy_port="${SYNCTHING_PROXY_PORT:-7443}"
     local gui_port="${SYNCTHING_GUI_BIND##*:}"
     [[ "$gui_port" =~ ^[0-9]+$ ]] || gui_port="8384"
@@ -58,7 +59,7 @@ SUM
             1)
                 echo "${c_txt} 1) только localhost — GUI через SSH-туннель (безопаснее)${c_off}"
                 echo "${c_txt} 2) субдомен напрямую через nginx (HTTPS терминирует nginx)${c_off}"
-                echo "${c_txt} 3) субдомен через промежуточный прокси (HTTPS терминирует прокси)${c_off}"
+                echo "${c_txt} 3) субдомен через промежуточный прокси xray REALITY (для браузеров TLS терминирует nginx:8443)${c_off}"
                 case "$(ask "1/2/3" "1")" in
                     2) gui_mode="public"
                        local sub_in
@@ -70,7 +71,7 @@ SUM
                        sub_in="$(ask "Поддомен GUI (без домена)" "${SUB_SYNC%%.*}")"
                        [[ "$sub_in" == *.* ]] && SUB_SYNC="$sub_in" || SUB_SYNC="$sub_in.$DOMAIN"
                        update_env SUB_SYNC "$SUB_SYNC"; dns_hint "$SUB_SYNC"
-                       proxy_port="$(ask "Порт промежуточного прокси (loopback)" "$proxy_port")"
+                       proxy_port="$(ask "Порт inbound промежуточного прокси xray на loopback (на него nginx направит SNI)" "$proxy_port")"
                        update_env SYNCTHING_PROXY_PORT "$proxy_port" ;;
                     *) gui_mode="local" ;;
                 esac ;;
@@ -119,18 +120,31 @@ SUM
 
     docker compose -f "$COMPOSE_FILE" up -d syncthing
 
+    # Официальный образ хранит конфиг в /var/syncthing/config ->
+    # на хосте это $DATA_DIR/syncthing/config/config.xml (старое расположение тоже учитываем)
+    local st_cfg="$DATA_DIR/syncthing/config/config.xml"
+    [[ -f "$DATA_DIR/syncthing/config.xml" ]] && st_cfg="$DATA_DIR/syncthing/config.xml"
+
     # Ожидание инициализации Syncthing (до 30 секунд)
     log "Ожидание инициализации Syncthing..."
     for i in {1..15}; do
-        if [[ -f "$DATA_DIR/syncthing/config.xml" ]]; then
-            log "config.xml найден (попытка $i/15)"
+        if [[ -f "$st_cfg" ]]; then
+            log "config.xml найден (попытка $i/15): $st_cfg"
             break
         fi
         sleep 2
     done
 
+    # GUI должен отдавать plain HTTP — TLS терминирует nginx/промежуточный прокси.
+    # Иначе за прокси браузер получает self-signed сертификат Syncthing.
+    if [[ -f "$st_cfg" ]] && grep -q 'tls="true"' "$st_cfg"; then
+        sed -i 's|tls="true"|tls="false"|' "$st_cfg"
+        docker compose -f "$COMPOSE_FILE" restart syncthing
+        log "TLS в GUI отключён, контейнер перезапущен"
+    fi
+
     local key devid
-    key=$(grep -oPm1 '(?<=<apikey>)[^<]+' "$DATA_DIR/syncthing/config.xml" 2>/dev/null || true)
+    key=$(grep -oPm1 '(?<=<apikey>)[^<]+' "$st_cfg" 2>/dev/null || true)
     if [[ -n "$key" ]]; then
         # Ждём готовности API (до 20 секунд)
         log "Ожидание готовности API Syncthing..."
@@ -184,9 +198,19 @@ SUM
     }
 }"
     elif [[ "$gui_mode" == "proxy" ]]; then
-        rm -f "$CONFIG_ROOT/config/nginx/conf.d/60-sync.conf"
+        # Сайт на 8443 ОБЯЗАТЕЛЕН: браузер — не-REALITY клиент, xray пробрасывает
+        # его handshake в dest, поэтому TLS с валидным сертификатом терминирует nginx.
+        add_site 60-sync "server {
+    listen 127.0.0.1:8443 ssl;
+    server_name $SUB_SYNC;
+    ssl_certificate     $CONFIG_ROOT/config/nginx/certs/fullchain.pem;
+    ssl_certificate_key $CONFIG_ROOT/config/nginx/certs/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:$gui_port;
+        include $CONFIG_ROOT/config/nginx/proxy_common.conf;
+    }
+}"
         # SNI-маршрут stream: sync.$DOMAIN -> промежуточный прокси на loopback
-        # (TLS терминируется на прокси; прокси передаёт plain HTTP на 127.0.0.1:$gui_port)
         printf 'upstream stream_syncthing { server 127.0.0.1:%s; }\n' "$proxy_port" > "$proxy_conf"
         sed -i "/stream_syncthing;/d" "$map_file" 2>/dev/null || true
         sed -i "s|^    default web_tls;|    $SUB_SYNC stream_syncthing;\n    default web_tls;|" "$map_file"
@@ -202,7 +226,9 @@ SUM
     [[ "$gui_mode" == "proxy" ]] && gui_via="через промежуточный прокси 127.0.0.1:$proxy_port"
     if [[ "$gui_mode" != "local" ]]; then
         local dest_lines=()
-        [[ "$gui_mode" == "proxy" ]] && dest_lines+=("  dest промежуточного прокси (куда слать трафик): 127.0.0.1:$gui_port")
+        [[ "$gui_mode" == "proxy" ]] && dest_lines+=(
+            "  xray: SNI $SUB_SYNC -> inbound 127.0.0.1:$proxy_port (REALITY)"
+            "  dest в конфиге xray (fallback для браузеров): 127.0.0.1:8443")
         show_connection_info "Syncthing" \
             "GUI ($gui_via):" \
             "  URL: https://$SUB_SYNC" \

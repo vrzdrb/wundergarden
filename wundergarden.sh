@@ -291,7 +291,7 @@ system_update() {
     echo "${c_txt}Обновление пакетов...${c_off}"
     apt upgrade -y && log "apt upgrade выполнен"
     echo "${c_txt}Установка базовых утилит и сервисов безопасности...${c_off}"
-    apt install -y mc htop cron ipset ufw fail2ban chkrootkit rkhunter && log "Установлены: mc, htop, cron, ipset, ufw, fail2ban, chkrootkit, rkhunter"
+    apt install -y mc sudo htop cron ipset ufw fail2ban chkrootkit rkhunter && log "Установлены: mc, htop, cron, ipset, ufw, fail2ban, chkrootkit, rkhunter"
     echo "${c_txt}Удаление ненужных пакетов...${c_off}"
     apt autoremove -y && log "apt autoremove выполнен"
     echo "${c_txt}Очистка кэша...${c_off}"

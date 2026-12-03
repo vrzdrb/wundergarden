@@ -334,6 +334,11 @@ add_stream_passthrough() {
     update_env STREAM_DOMAINS "$lst"
 
     local map_file="$CONFIG_ROOT/config/nginx/stream.d/00-map.conf"
+    # Сохраняем записи других модулей (например, stream_syncthing) —
+    # они не управляются через STREAM_DOMAINS и не должны затираться.
+    local extra_lines=""
+    [[ -f "$map_file" ]] && extra_lines=$(awk '/^map /{inmap=1; next} inmap && /^}/{inmap=0} inmap' "$map_file" \
+        | grep -E '\S+[[:space:]]+\S+;' | grep -vE 'host_passthrough_|default[[:space:]]+web_tls' || true)
     {
         echo "map \$ssl_preread_server_name \$stream_upstream {"
         local e d p seen_ports=""
@@ -342,6 +347,7 @@ add_stream_passthrough() {
             d="${e%%:*}"; p="${e##*:}"
             printf '    %-40s host_passthrough_%s;\n' "$d" "$p"
         done; unset IFS
+        [[ -n "$extra_lines" ]] && printf '%s\n' "$extra_lines"
         echo "    default web_tls;"
         echo "}"
         echo "upstream web_tls { server 127.0.0.1:8443; }"
@@ -357,11 +363,55 @@ add_stream_passthrough() {
     reload_nginx
 }
 
+# Удаляет домен из STREAM_DOMAINS и пересобирает 00-map.conf,
+# сохраняя записи других модулей. Файл никогда не удаляется целиком:
+# без map переменная $stream_upstream не определена и nginx -t падает.
+remove_stream_passthrough() {
+    local domain="$1"
+    [[ -z "$domain" ]] && return 0
+    local lst="${STREAM_DOMAINS:-}" new_lst="" e
+    IFS=','; for e in $lst; do
+        [[ -z "$e" ]] && continue
+        [[ "${e%%:*}" == "$domain" ]] && continue
+        new_lst="${new_lst:+$new_lst,}$e"
+    done; unset IFS
+    STREAM_DOMAINS="$new_lst"
+    update_env STREAM_DOMAINS "$new_lst"
+
+    local map_file="$CONFIG_ROOT/config/nginx/stream.d/00-map.conf"
+    local extra_lines=""
+    [[ -f "$map_file" ]] && extra_lines=$(awk '/^map /{inmap=1; next} inmap && /^}/{inmap=0} inmap' "$map_file" \
+        | grep -E '\S+[[:space:]]+\S+;' | grep -vE 'host_passthrough_|default[[:space:]]+web_tls' || true)
+    {
+        echo "map \$ssl_preread_server_name \$stream_upstream {"
+        local d p seen_ports=""
+        IFS=','; for e in $new_lst; do
+            [[ -z "$e" ]] && continue
+            d="${e%%:*}"; p="${e##*:}"
+            printf '    %-40s host_passthrough_%s;\n' "$d" "$p"
+        done; unset IFS
+        [[ -n "$extra_lines" ]] && printf '%s\n' "$extra_lines"
+        echo "    default web_tls;"
+        echo "}"
+        echo "upstream web_tls { server 127.0.0.1:8443; }"
+        IFS=','; for e in $new_lst; do
+            [[ -z "$e" ]] && continue
+            p="${e##*:}"
+            [[ ":$seen_ports:" == *":$p:"* ]] && continue
+            seen_ports+="${seen_ports:+:}$p"
+            printf 'upstream host_passthrough_%s { server 127.0.0.1:%s; }\n' "$p" "$p"
+        done; unset IFS
+    } > "$map_file"
+    log "stream: $domain удалён из 00-map.conf"
+    reload_nginx
+}
+
 remove_sftpgo() {
     docker compose -f "$CONFIG_ROOT/docker-compose.yml" down --volumes sftpgo sftpgo-db 2>/dev/null || true
     rm_site 30-sftpgo
     rm_site 35-webdav
-    rm -f "$CONFIG_ROOT/config/nginx/stream.d/00-map.conf"
+    remove_stream_passthrough "${SUB_FILES:-}"
+    remove_stream_passthrough "${SUB_WEBDAV:-}"
     reload_nginx
     local sftpdata="${SFTPGO_DATA:-/opt/homeserver/sftpgo}"
     if [[ -d "$sftpdata" ]]; then

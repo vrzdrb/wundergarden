@@ -372,6 +372,10 @@ SUM
                     fi
                 done; unset IFS
                 lst="$entry_clean"; update_env STREAM_DOMAINS "$lst"
+                # Сохраняем записи других модулей (например, stream_syncthing)
+                local map_file="$NGINX_CONFIG_DIR/stream.d/00-map.conf" extra_lines=""
+                [[ -f "$map_file" ]] && extra_lines=$(awk '/^map /{inmap=1; next} inmap && /^}/{inmap=0} inmap' "$map_file" \
+                    | grep -E '\S+[[:space:]]+\S+;' | grep -vE 'host_passthrough_|default[[:space:]]+web_tls' || true)
                 {
                     echo "map \$ssl_preread_server_name \$stream_upstream {"
                     local entry d p seen_ports=""
@@ -380,6 +384,7 @@ SUM
                         d="${entry%%:*}"; p="${entry##*:}"
                         printf '    %-40s host_passthrough_%s;\n' "$d" "$p"
                     done; unset IFS
+                    [[ -n "$extra_lines" ]] && printf '%s\n' "$extra_lines"
                     echo "    default web_tls;"
                     echo "}"
                     echo "upstream web_tls { server 127.0.0.1:8443; }"
