@@ -33,19 +33,32 @@ install_nginx_host() {
     # is-active оставлял этот дефолтный конффиг висеть в работающем процессе, и
     # 443 никогда не начинал слушаться.
     if ! command -v nginx >/dev/null 2>&1; then
-        log "Устанавливаю nginx-full из репозитория Debian..."
+        log "Устанавливаю nginx из репозитория Debian..."
         apt-get update -qq
-        apt-get install -y -qq nginx-full
+        apt-get install -y -qq nginx-core libnginx-mod-stream
     else
         log "nginx binary уже установлен: $(nginx -v 2>&1)"
     fi
 
-    # Проверяем наличие нужных модулей
+    command -v nginx >/dev/null 2>&1 || die "nginx не найден в PATH (проверьте /usr/sbin)"
+
+    # В Debian stream — динамический модуль; ssl_preread входит в libnginx-mod-stream.
+    if ! dpkg -s libnginx-mod-stream >/dev/null 2>&1; then
+        log "Устанавливаю динамический модуль stream..."
+        apt-get update -qq
+        apt-get install -y -qq libnginx-mod-stream
+    fi
+
+    if [[ ! -e /etc/nginx/modules-enabled/50-mod-stream.conf && -f /usr/share/nginx/modules-available/mod-stream.conf ]]; then
+        ln -sf /usr/share/nginx/modules-available/mod-stream.conf /etc/nginx/modules-enabled/50-mod-stream.conf
+    fi
+
     if nginx -V 2>&1 | grep -q 'with-stream'; then
         log "Модуль stream: присутствует"
     else
         die "nginx собран без модуля stream"
     fi
+
     if nginx -V 2>&1 | grep -q 'with-stream_ssl_preread_module'; then
         log "Модуль stream_ssl_preread: присутствует"
     else
