@@ -1,75 +1,66 @@
 #!/usr/bin/env bash
-
 # Цветовые переменные (на случай, если не загружены из основного скрипта)
 c_txt=${c_txt:-$'\033[96m'}
 c_off=${c_off:-$'\033[0m'}
 
 install_docker() {
-    local docker_ok=false
-    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-        docker_ok=true
+  local docker_ok=false
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    docker_ok=true
+  fi
+  if [[ "$docker_ok" == true ]]; then
+    if systemctl is-active --quiet docker; then
+      log "Docker уже установлен и daemon работает: $(docker --version)"
+      return 0
     fi
-
-    if [[ "$docker_ok" == true ]]; then
-        if systemctl is-active --quiet docker; then
-            log "Docker уже установлен и daemon работает: $(docker --version)"
-            return 0
-        fi
-        log "Docker установлен, но сервис не запущен — запускаю daemon..."
-        systemctl enable --now docker >/dev/null 2>&1 || die "не удалось запустить docker.service"
-        docker info >/dev/null 2>&1 || die "docker daemon не отвечает после старта"
-        docker compose version >/dev/null 2>&1 || die "docker compose plugin не появился"
-        log "Docker daemon восстановлен: $(docker --version)"
-        return 0
-    fi
-
-    log "Устанавливаю Docker (download.docker.com)..."
-    local os_id os_like
-    os_id="$(. /etc/os-release && echo "$ID")"
-    os_like="$(. /etc/os-release && echo "${ID_LIKE:-}")"
-    local distro="debian"
-
-    if [[ "$os_id" == "ubuntu" ]]; then
-        distro="ubuntu"
-    elif [[ "$os_id" == "debian" ]]; then
-        distro="debian"
-    else
-        case "$os_like" in
-            *ubuntu*) distro="ubuntu" ;;
-            *debian*) distro="debian" ;;
-            *) die "поддерживаются Debian/Ubuntu (обнаружен: $os_id / $os_like)" ;;
-        esac
-    fi
-
-    apt-get update -qq
-    apt-get install -y -qq ca-certificates curl gnupg
-    install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL "https://download.docker.com/linux/$distro/gpg" -o /etc/apt/keyrings/docker.asc
-    chmod a+r /etc/apt/keyrings/docker.asc
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$distro $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
-        > /etc/apt/sources.list.d/docker.list
-
-    apt-get update -qq
-    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-
-    systemctl enable --now docker >/dev/null 2>&1 || die "не удалось включить/запустить docker.service"
-    docker info >/dev/null 2>&1 || die "docker daemon не отвечает после установки"
+    log "Docker установлен, но сервис не запущен — запускаю daemon..."
+    systemctl enable --now docker >/dev/null 2>&1 || die "не удалось запустить docker.service"
+    docker info >/dev/null 2>&1 || die "docker daemon не отвечает после старта"
     docker compose version >/dev/null 2>&1 || die "docker compose plugin не появился"
-    log "Docker установлен: $(docker --version), compose: $(docker compose version --short)"
-
-    apt-get install -y -qq unattended-upgrades \
-        && cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+    log "Docker daemon восстановлен: $(docker --version)"
+    return 0
+  fi
+  log "Устанавливаю Docker (download.docker.com)..."
+  local os_id os_like
+  os_id="$(. /etc/os-release && echo "$ID")"
+  os_like="$(. /etc/os-release && echo "${ID_LIKE:-}")"
+  local distro="debian"
+  if [[ "$os_id" == "ubuntu" ]]; then
+    distro="ubuntu"
+  elif [[ "$os_id" == "debian" ]]; then
+    distro="debian"
+  else
+    case "$os_like" in
+      *ubuntu*) distro="ubuntu" ;;
+      *debian*) distro="debian" ;;
+      *) die "поддерживаются Debian/Ubuntu (обнаружен: $os_id / $os_like)" ;;
+    esac
+  fi
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl gnupg
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/$distro/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$distro $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  systemctl enable --now docker >/dev/null 2>&1 || die "не удалось включить/запустить docker.service"
+  docker info >/dev/null 2>&1 || die "docker daemon не отвечает после установки"
+  docker compose version >/dev/null 2>&1 || die "docker compose plugin не появился"
+  log "Docker установлен: $(docker --version), compose: $(docker compose version --short)"
+  apt-get install -y -qq unattended-upgrades \
+    && cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
-    if dpkg -l unattended-upgrades 2>/dev/null | grep -q '^ii'; then
-        log "unattended-upgrades включён: security-обновления хоста ставятся автоматически."
-    else
-        warn "unattended-upgrades не установился — включите вручную (apt install unattended-upgrades)."
-    fi
-
-    if [[ ! -f /etc/docker/daemon.json ]]; then
-        cat > /etc/docker/daemon.json <<'EOF'
+  if dpkg -l unattended-upgrades 2>/dev/null | grep -q '^ii'; then
+    log "unattended-upgrades включён: security-обновления хоста ставятся автоматически."
+  else
+    warn "unattended-upgrades не установился — включите вручную (apt install unattended-upgrades)."
+  fi
+  if [[ ! -f /etc/docker/daemon.json ]]; then
+    cat > /etc/docker/daemon.json <<'EOF'
 {
   "live-restore": true,
   "no-new-privileges": true,
@@ -78,13 +69,13 @@ EOF
   "default-ulimits": { "nofile": { "Name": "nofile", "Hard": 64000, "Soft": 64000 } }
 }
 EOF
-        systemctl reload docker >/dev/null 2>&1 || true
-        docker info >/dev/null 2>&1 || die "docker daemon не отвечает после записи daemon.json"
-        log "daemon.json: live-restore, no-new-privileges, ротация логов, ulimits nofile=64000."
-        warn "daemon-дефолт no-new-privileges применяется к НОВЫМ контейнерам — старые пересоздадутся при up -d."
-    else
-        log "daemon.json уже существует — оставляю как есть (сверьте live-restore/no-new-privileges вручную)."
-        if ! python3 - <<'PY' >/dev/null 2>&1
+    systemctl reload docker >/dev/null 2>&1 || true
+    docker info >/dev/null 2>&1 || die "docker daemon не отвечает после записи daemon.json"
+    log "daemon.json: live-restore, no-new-privileges, ротация логов, ulimits nofile=64000."
+    warn "daemon-дефолт no-new-privileges применяется к НОВЫМ контейнерам — старые пересоздадутся при up -d."
+  else
+    log "daemon.json уже существует — оставляю как есть (сверьте live-restore/no-new-privileges вручную)."
+    if ! python3 - <<'PY' >/dev/null 2>&1
 import json, sys
 p = '/etc/docker/daemon.json'
 try:
@@ -96,61 +87,55 @@ if not data.get('live-restore', False):
 if not data.get('no-new-privileges', False):
     sys.exit(1)
 PY
-        then
-            warn "daemon.json существует, но отсутствуют live-restore/no-new-privileges — проверьте его вручную."
-        fi
+    then
+      warn "daemon.json существует, но отсутствуют live-restore/no-new-privileges — проверьте его вручную."
     fi
+  fi
 }
 
 validate_required_secrets() {
-    [[ -f "$ENV_FILE" ]] || return 0
-    load_env >/dev/null 2>&1 || true
-
-    local required=(
-        COUCHDB_USER
-        COUCHDB_PASSWORD
-        SFTPGO_ADMIN_PASSWORD
-        SFTPGO_DB_PASSWORD
-        SFTPGO_DB_ROOT_PASSWORD
-        TURN_PASSWORD
-        CLASSQUIZ_SECRET_KEY
-        GITEA_DB_PASSWORD
-        LIMESURVEY_DB_PASSWORD
-        LIMESURVEY_DB_ROOT_PASSWORD
-        LIMESURVEY_ADMIN_PASSWORD
-        MUMBLE_SUPERUSER_PASSWORD
-    )
-
-    local missing=()
-    local v
-    for v in "${required[@]}"; do
-        if [[ -z "${!v:-}" ]]; then
-            missing+=("$v")
-        fi
-    done
-
-    if (( ${#missing[@]} > 0 )); then
-        echo "${c_mag}=== Отсутствуют обязательные переменные окружения ===${c_off}"
-        for v in "${missing[@]}"; do
-            echo "  ❌ $v"
-        done
-        die "Заполните переменные окружения в $ENV_FILE и повторите попытку"
+  [[ -f "$ENV_FILE" ]] || return 0
+  load_env >/dev/null 2>&1 || true
+  local required=(
+    COUCHDB_USER
+    COUCHDB_PASSWORD
+    SFTPGO_ADMIN_PASSWORD
+    SFTPGO_DB_PASSWORD
+    SFTPGO_DB_ROOT_PASSWORD
+    TURN_PASSWORD
+    CLASSQUIZ_SECRET_KEY
+    GITEA_DB_PASSWORD
+    LIMESURVEY_DB_PASSWORD
+    LIMESURVEY_DB_ROOT_PASSWORD
+    LIMESURVEY_ADMIN_PASSWORD
+    MUMBLE_SUPERUSER_PASSWORD
+  )
+  local missing=()
+  local v
+  for v in "${required[@]}"; do
+    if [[ -z "${!v:-}" ]]; then
+      missing+=("$v")
     fi
+  done
+  if (( ${#missing[@]} > 0 )); then
+    echo "${c_mag}=== Отсутствуют обязательные переменные окружения ===${c_off}"
+    for v in "${missing[@]}"; do
+      echo "  ❌ $v"
+    done
+    die "Заполните переменные окружения в $ENV_FILE и повторите попытку"
+  fi
 }
 
 gen_compose() {
-    cat > "$COMPOSE_FILE" <<'COMPOSE_EOF'
+  cat > "$COMPOSE_FILE" <<'COMPOSE_EOF'
 name: homeserver
-
 x-log: &log
   driver: json-file
   options:
     max-size: "1m"
     max-file: "2"
-
 x-harden: &harden
   pids_limit: 400
-
 services:
   couchdb:
     image: couchdb:3.3
@@ -171,7 +156,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
-
   radicale:
     image: tomsquest/docker-radicale:latest
     restart: unless-stopped
@@ -190,7 +174,6 @@ services:
       retries: 5
       start_period: 20s
     networks: [net-cal]
-
   sftpgo:
     image: drakkan/sftpgo:v2-alpine
     restart: unless-stopped
@@ -225,7 +208,6 @@ services:
     networks: [net-sftpgo]
     depends_on:
       - sftpgo-db
-
   syncthing:
     image: syncthing/syncthing:latest
     restart: unless-stopped
@@ -245,7 +227,6 @@ services:
       - "21027:21027/udp"
       - ${SYNCTHING_GUI_BIND:-127.0.0.1:8384}:8384
     networks: [net-sync]
-
   matrix:
     image: ${MATRIX_IMAGE}
     restart: unless-stopped
@@ -268,7 +249,6 @@ services:
       retries: 5
       start_period: 20s
     networks: [net-matrix]
-
   coturn:
     image: coturn/coturn:latest
     restart: unless-stopped
@@ -277,7 +257,6 @@ services:
     network_mode: host
     volumes:
       - ./data/coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
-
   luanti:
     image: ${LUANTI_IMAGE}
     restart: unless-stopped
@@ -298,7 +277,6 @@ services:
       - "30000:30000/udp"
     stdin_open: true
     tty: true
-
   searxng:
     image: searxng/searxng:latest
     restart: unless-stopped
@@ -316,7 +294,6 @@ services:
       retries: 5
       start_period: 20s
     networks: [net-search]
-
   excalidraw:
     image: ${EXCALIDRAW_IMAGE:-alswl/excalidraw:latest}
     restart: unless-stopped
@@ -340,7 +317,6 @@ services:
       retries: 3
       start_period: 15s
     networks: [net-draw]
-
   excalidraw-room:
     image: ${EXCALIDRAW_ROOM_IMAGE:-alswl/excalidraw-room-go:v0.1.0}
     restart: unless-stopped
@@ -351,7 +327,6 @@ services:
     ports:
       - "127.0.0.1:3012:8082"
     networks: [net-draw]
-
   excalidraw-storage:
     image: ${EXCALIDRAW_STORAGE_IMAGE:-alswl/excalidraw-storage-backend:v2023.11.11}
     restart: unless-stopped
@@ -366,7 +341,6 @@ services:
       - ${EXCALIDRAW_STORAGE:-./data/excalidraw}:/data
     depends_on: [excalidraw-db]
     networks: [net-draw]
-
   excalidraw-db:
     image: ${EXCALIDRAW_DB_IMAGE:-mongo:7}
     restart: unless-stopped
@@ -379,7 +353,6 @@ services:
     volumes:
       - ${EXCALIDRAW_DB_DATA:-./data/excalidraw-db}:/data/db
     networks: [net-draw]
-
   sftpgo-db:
     image: mariadb:11
     restart: unless-stopped
@@ -393,7 +366,6 @@ services:
     volumes:
       - ./data/sftpgo-db:/var/lib/mysql
     networks: [net-sftpgo]
-
   etherpad:
     image: ${ETHERPAD_IMAGE:-etherpad/etherpad:latest}
     restart: unless-stopped
@@ -407,7 +379,6 @@ services:
     networks: [net-pad]
     depends_on:
       - etherpad-db
-
   etherpad-db:
     image: mariadb:11
     restart: unless-stopped
@@ -421,7 +392,6 @@ services:
     volumes:
       - ./data/etherpad-db:/var/lib/mysql
     networks: [net-pad]
-
   mumble:
     image: ${MUMBLE_IMAGE:-mumblevoip/mumble-server:latest}
     restart: unless-stopped
@@ -445,7 +415,6 @@ services:
     ports:
       - "64738:64738/tcp"
       - "64738:64738/udp"
-
   classquiz-frontend:
     image: ${CLASSQUIZ_FRONTEND_IMAGE:-ghcr.io/mawoka-myblock/classquiz-frontend:master}
     restart: unless-stopped
@@ -459,7 +428,6 @@ services:
     networks: [net-quiz]
     depends_on:
       - classquiz-api
-
   classquiz-api:
     image: ${CLASSQUIZ_IMAGE:-ghcr.io/mawoka-myblock/classquiz-backend:master}
     restart: unless-stopped
@@ -491,7 +459,6 @@ services:
       - classquiz-db
       - classquiz-redis
       - classquiz-meili
-
   classquiz-worker:
     image: ${CLASSQUIZ_IMAGE:-ghcr.io/mawoka-myblock/classquiz-backend:master}
     restart: unless-stopped
@@ -504,7 +471,6 @@ services:
     depends_on:
       - classquiz-db
       - classquiz-redis
-
   classquiz-db:
     image: postgres:14-alpine
     restart: unless-stopped
@@ -517,14 +483,12 @@ services:
     volumes:
       - ./data/classquiz-db:/var/lib/postgresql/data
     networks: [net-quiz]
-
   classquiz-redis:
     image: valkey/valkey:alpine
     restart: unless-stopped
     <<: *harden
     logging: *log
     networks: [net-quiz]
-
   classquiz-meili:
     image: getmeili/meilisearch:v0.28.0
     restart: unless-stopped
@@ -536,7 +500,6 @@ services:
     volumes:
       - ./data/classquiz-meili:/data.ms
     networks: [net-quiz]
-
   limesurvey:
     image: ${LIMESURVEY_IMAGE:-limesurvey/limesurvey:latest}
     restart: unless-stopped
@@ -562,7 +525,6 @@ services:
     networks: [net-survey]
     depends_on:
       - limesurvey-db
-
   limesurvey-db:
     image: ${LIMESURVEY_DB_IMAGE:-mariadb:11}
     restart: unless-stopped
@@ -576,7 +538,6 @@ services:
     volumes:
       - ./data/limesurvey-db:/var/lib/mysql
     networks: [net-survey]
-
   gitea:
     image: docker.gitea.com/gitea:1.27.0
     restart: unless-stopped
@@ -618,7 +579,6 @@ services:
       retries: 5
       start_period: 30s
     networks: [net-gitea]
-
   gitea-db:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -636,7 +596,6 @@ services:
     volumes:
       - ./data/gitea-db:/var/lib/postgresql/data
     networks: [net-gitea]
-
   netdata:
     image: netdata/netdata:stable
     restart: unless-stopped
@@ -661,7 +620,6 @@ services:
       - /etc/group:/host/etc/group:ro
       - /etc/os-release:/host/etc/os-release:ro
     networks: [net-monitor]
-
   socket-proxy:
     image: tecnativa/docker-socket-proxy:latest
     restart: unless-stopped
@@ -682,7 +640,6 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [net-monitor]
-
 networks:
   net-gitea:
   net-monitor:
@@ -698,43 +655,46 @@ networks:
   net-mumble:
   net-quiz:
   net-survey:
-
 volumes:
   netdata-lib:
   netdata-cache:
-
 COMPOSE_EOF
+  # Публикация 22000/tcp+udp управляется SYNCTHING_PUBLISH_SYNC (true|false).
+  # Рендерер определён в modules/40-syncthing.sh; все модули загружаются до main,
+  # поэтому порядок sourcing (00 раньше 40) роли не играет.
+  local st_tmp
+  st_tmp="$(mktemp)"
+  syncthing_render_compose_ports "${SYNCTHING_PUBLISH_SYNC:-true}" > "$st_tmp" \
+    || die "не удалось применить SYNCTHING_PUBLISH_SYNC к $COMPOSE_FILE"
+  cat "$st_tmp" > "$COMPOSE_FILE"
+  rm -f "$st_tmp"
 }
 
 prep_system() {
-    log "=== Подготовка системы ==="
-    command -v openssl >/dev/null || apt-get install -y -qq openssl
-    install_docker
-
-    # Спрашиваем о добавлении пользователей в группу docker
-    echo "${c_txt}Каких пользователей добавить в группу docker? (через пробел, Enter — пропустить)${c_off}"
-    local docker_users
-    read -rp "Пользователи: " docker_users || true
-    if [[ -n "$docker_users" ]]; then
-        for user in $docker_users; do
-            if id "$user" >/dev/null 2>&1; then
-                usermod -aG docker "$user" && log "Пользователь $user добавлен в группу docker"
-            else
-                warn "Пользователь $user не найден"
-            fi
-        done
-    fi
-
-    # Читаем часовой пояс из системы (настроен в подменю "Настройка сервера")
-    local tz
-    tz="$(timedatectl show --property=Timezone --value 2>/dev/null || echo "Europe/Moscow")"
-    log "Часовой пояс из системы: $tz"
-
-    mkdir -p "$CONFIG_ROOT"/{config/couchdb,data/{couchdb,radicale,syncthing,searxng,luanti/config},backups}
-
-    # Создаём .env автоматически, если его нет
-    if [[ ! -f "$ENV_FILE" ]]; then
-        cat > "$ENV_FILE" <<EOF
+  log "=== Подготовка системы ==="
+  command -v openssl >/dev/null || apt-get install -y -qq openssl
+  install_docker
+  # Спрашиваем о добавлении пользователей в группу docker
+  echo "${c_txt}Каких пользователей добавить в группу docker? (через пробел, Enter — пропустить)${c_off}"
+  local docker_users
+  read -rp "Пользователи: " docker_users || true
+  if [[ -n "$docker_users" ]]; then
+    for user in $docker_users; do
+      if id "$user" >/dev/null 2>&1; then
+        usermod -aG docker "$user" && log "Пользователь $user добавлен в группу docker"
+      else
+        warn "Пользователь $user не найден"
+      fi
+    done
+  fi
+  # Читаем часовой пояс из системы (настроен в подменю "Настройка сервера")
+  local tz
+  tz="$(timedatectl show --property=Timezone --value 2>/dev/null || echo "Europe/Moscow")"
+  log "Часовой пояс из системы: $tz"
+  mkdir -p "$CONFIG_ROOT"/{config/couchdb,data/{couchdb,radicale,syncthing,searxng,luanti/config},backups}
+  # Создаём .env автоматически, если его нет
+  if [[ ! -f "$ENV_FILE" ]]; then
+    cat > "$ENV_FILE" <<EOF
 TZ=$tz
 LANG_UI=ru
 HSTS_ENABLED=false
@@ -774,6 +734,7 @@ SYNCTHING_GUI_AUTH=admin:$(gen_pass)
 SYNCTHING_GUI_BIND=127.0.0.1:8384
 SYNCTHING_SYNC_DIR=$CONFIG_ROOT/data/syncthing/sync
 SYNCTHING_RESCAN=3600
+SYNCTHING_PUBLISH_SYNC=true
 EXCALIDRAW_STORAGE=$CONFIG_ROOT/data/excalidraw
 EXCALIDRAW_DB_IMAGE=mongo:7
 EXCALIDRAW_DB_USER=excalidraw
@@ -807,154 +768,140 @@ GITEA_PORT=3000
 GITEA_STREAM_PORT=
 GITEA_DB_PASSWORD=$(gen_pass)
 EOF
-        chmod 600 "$ENV_FILE"
-        log "Конфигурация создана"
-    else
-        log "Конфигурация уже существует"
-    fi
-
-    load_env
-    validate_required_secrets
-    mkdir -p "$CONFIG_ROOT"/{config/couchdb,data/{couchdb,radicale,syncthing,searxng,luanti/config},backups}
-    mkdir -p "$CONFIG_ROOT"/config/nginx/{conf.d,stream.d,htpasswd,certs}
-
-    gen_compose
-    docker compose -f "$COMPOSE_FILE" config >/dev/null 2>&1 || die "docker compose config завершился с ошибкой — проверьте .env и compose файл"
-    log "Подготовка завершена. Секреты в $ENV_FILE (права 600)."
-    warn "Дальше: пункт 3 (nginx и сертификаты: сначала установка nginx, затем сертификаты, затем запуск)."
-    warn "Не забудьте: A-записи поддоменов -> ваш статический IP, проброс 80/443 на роутере."
+    chmod 600 "$ENV_FILE"
+    log "Конфигурация создана"
+  else
+    log "Конфигурация уже существует"
+  fi
+  load_env
+  # ключ публикации 22000 появился позже — дописываем в уже существующий .env
+  [[ -n "${SYNCTHING_PUBLISH_SYNC:-}" ]] || update_env SYNCTHING_PUBLISH_SYNC true
+  validate_required_secrets
+  mkdir -p "$CONFIG_ROOT"/{config/couchdb,data/{couchdb,radicale,syncthing,searxng,luanti/config},backups}
+  mkdir -p "$CONFIG_ROOT"/config/nginx/{conf.d,stream.d,htpasswd,certs}
+  gen_compose
+  docker compose -f "$COMPOSE_FILE" config >/dev/null 2>&1 || die "docker compose config завершился с ошибкой — проверьте .env и compose файл"
+  log "Подготовка завершена. Секреты в $ENV_FILE (права 600)."
+  warn "Дальше: пункт 3 (nginx и сертификаты: сначала установка nginx, затем сертификаты, затем запуск)."
+  warn "Не забудьте: A-записи поддоменов -> ваш статический IP, проброс 80/443 на роутере."
 }
 
 ensure_prepared() { [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" ]] || { warn "Сначала выполните пункт 2 (подготовка)."; prep_system; }; load_env; validate_required_secrets; }
 
 # Проверка зависимостей перед установкой сервиса
 check_dependencies() {
-    local missing=()
-
-    if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-        missing+=("Docker daemon (docker info не отвечает)")
-    fi
-
-    if ! docker compose version >/dev/null 2>&1; then
-        missing+=("docker compose plugin")
-    fi
-
-    if ! command -v nginx >/dev/null 2>&1 || ! systemctl is-active --quiet nginx; then
-        missing+=("nginx (пункт меню: nginx и сертификаты → Установить nginx на хост)")
-    fi
-
-    if [[ ! -f "$CONFIG_ROOT/config/nginx/certs/fullchain.pem" || ! -f "$CONFIG_ROOT/config/nginx/certs/privkey.pem" ]]; then
-        missing+=("SSL-сертификаты (пункт меню: nginx и сертификаты → Сертификаты)")
-    fi
-
-    if ! docker compose -f "$COMPOSE_FILE" config >/dev/null 2>&1; then
-        missing+=("docker compose config (проверьте .env, compose файл и переменные)" )
-    fi
-
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo ""
-        echo "${c_mag}=== Отсутствуют необходимые компоненты ===${c_off}"
-        for m in "${missing[@]}"; do
-            echo "  ❌ $m"
-        done
-        echo ""
-        die "Установите недостающие компоненты и повторите попытку"
-    fi
+  local missing=()
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    missing+=("Docker daemon (docker info не отвечает)")
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    missing+=("docker compose plugin")
+  fi
+  if ! command -v nginx >/dev/null 2>&1 || ! systemctl is-active --quiet nginx; then
+    missing+=("nginx (пункт меню: nginx и сертификаты → Установить nginx на хост)")
+  fi
+  if [[ ! -f "$CONFIG_ROOT/config/nginx/certs/fullchain.pem" || ! -f "$CONFIG_ROOT/config/nginx/certs/privkey.pem" ]]; then
+    missing+=("SSL-сертификаты (пункт меню: nginx и сертификаты → Сертификаты)")
+  fi
+  if ! docker compose -f "$COMPOSE_FILE" config >/dev/null 2>&1; then
+    missing+=("docker compose config (проверьте .env, compose файл и переменные)" )
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo ""
+    echo "${c_mag}=== Отсутствуют необходимые компоненты ===${c_off}"
+    for m in "${missing[@]}"; do
+      echo "  ❌ $m"
+    done
+    echo ""
+    die "Установите недостающие компоненты и повторите попытку"
+  fi
 }
 
 # Вывод параметров подключения с паузой
 show_connection_info() {
-    local service="$1"
-    shift
-    local params=("$@")
-
-    echo ""
-    echo "${c_mag}=== Параметры подключения: $service ===${c_off}"
-    for param in "${params[@]}"; do
-        echo "  $param"
-    done
-    echo ""
-    echo "${c_txt}⚠ Сохраните эти данные!${c_off}"
-    read -rp "Enter — продолжить " _ || true
+  local service="$1"
+  shift
+  local params=("$@")
+  echo ""
+  echo "${c_mag}=== Параметры подключения: $service ===${c_off}"
+  for param in "${params[@]}"; do
+    echo "  $param"
+  done
+  echo ""
+  echo "${c_txt}⚠ Сохраните эти данные!${c_off}"
+  read -rp "Enter — продолжить " _ || true
 }
 
 # Сохранение параметров подключения в файл
 log_connection_params() {
-    local service="$1"
-    shift
-    local params=("$@")
-    local params_file="$CONFIG_ROOT/connection_params.txt"
-
-    {
-        echo "=== $service ($(date '+%Y-%m-%d %H:%M:%S')) ==="
-        for param in "${params[@]}"; do
-            echo "  $param"
-        done
-        echo ""
-    } >> "$params_file"
-
-    chmod 600 "$params_file"
-    log "Параметры сохранены в: $params_file"
+  local service="$1"
+  shift
+  local params=("$@")
+  local params_file="$CONFIG_ROOT/connection_params.txt"
+  {
+    echo "=== $service ($(date '+%Y-%m-%d %H:%M:%S')) ==="
+    for param in "${params[@]}"; do
+      echo "  $param"
+    done
+    echo ""
+  } >> "$params_file"
+  chmod 600 "$params_file"
+  log "Параметры сохранены в: $params_file"
 }
 
 # Ожидание готовности контейнера
 # Использование: wait_container <имя_контейнера> <команда_проверки> [аргументы...]
 # Пример: wait_container sftpgo-db mariadb-admin ping -h127.0.0.1
 wait_container() {
-    local container="$1"
-    shift
-    local cmd=("$@")
-    local max_attempts=30
-    local attempt=1
-
-    log "Ожидание готовности контейнера $container..."
-
-    while [[ $attempt -le $max_attempts ]]; do
-        if ! docker compose ps "$container" >/dev/null 2>&1; then
-            warn "Контейнер $container ещё не создан/не существует — проверка отменена."
-            return 1
-        fi
-
-        if docker compose ps "$container" 2>/dev/null | grep -q "Up"; then
-            if docker compose exec -T "$container" "${cmd[@]}" >/dev/null 2>&1; then
-                log "Контейнер $container готов (попытка $attempt/$max_attempts)"
-                return 0
-            fi
-        fi
-
-        sleep 2
-        attempt=$((attempt + 1))
-    done
-
-    warn "Контейнер $container не готов после $max_attempts попыток"
-    return 1
+  local container="$1"
+  shift
+  local cmd=("$@")
+  local max_attempts=30
+  local attempt=1
+  log "Ожидание готовности контейнера $container..."
+  while [[ $attempt -le $max_attempts ]]; do
+    if ! docker compose ps "$container" >/dev/null 2>&1; then
+      warn "Контейнер $container ещё не создан/не существует — проверка отменена."
+      return 1
+    fi
+    if docker compose ps "$container" 2>/dev/null | grep -q "Up"; then
+      if docker compose exec -T "$container" "${cmd[@]}" >/dev/null 2>&1; then
+        log "Контейнер $container готов (попытка $attempt/$max_attempts)"
+        return 0
+      fi
+    fi
+    sleep 2
+    attempt=$((attempt + 1))
+  done
+  warn "Контейнер $container не готов после $max_attempts попыток"
+  return 1
 }
 
 # Просмотр логов контейнеров сервиса.
 # Использование: logs_menu <сервис1> [сервис2 ...]
 # Пример: logs_menu sftpgo sftpgo-db
 logs_menu() {
-    local services=("$@")
-    [[ ${#services[@]} -eq 0 ]] && { warn "logs_menu: не переданы сервисы"; return 1; }
-    while true; do
-        clear
-        echo "${c_mag} --- Логи ---${c_off}"
-        local i
-        for i in "${!services[@]}"; do
-            printf '  %s%d.%s %s\n' "${c_num}" "$((i+1))" "${c_off}" "${services[$i]}"
-        done
-        echo "  0. Назад"
-        local c
-        read -rp "Чьи логи смотрим: " c || return 0
-        [[ -z "$c" ]] && continue
-        case "$c" in
-            0) return 0 ;;
-            *[!0-9]*) warn "нужен номер пункта"; continue ;;
-        esac
-        if (( c >= 1 && c <= ${#services[@]} )); then
-            docker compose -f "$COMPOSE_FILE" logs -f --tail 100 "${services[$((c-1))]}" || true
-        else
-            warn "нет такого пункта"
-        fi
+  local services=("$@")
+  [[ ${#services[@]} -eq 0 ]] && { warn "logs_menu: не переданы сервисы"; return 1; }
+  while true; do
+    clear
+    echo "${c_mag} --- Логи ---${c_off}"
+    local i
+    for i in "${!services[@]}"; do
+      printf '  %s%d.%s %s\n' "${c_num}" "$((i+1))" "${c_off}" "${services[$i]}"
     done
+    echo "  0. Назад"
+    local c
+    read -rp "Чьи логи смотрим: " c || return 0
+    [[ -z "$c" ]] && continue
+    case "$c" in
+      0) return 0 ;;
+      *[!0-9]*) warn "нужен номер пункта"; continue ;;
+    esac
+    if (( c >= 1 && c <= ${#services[@]} )); then
+      docker compose -f "$COMPOSE_FILE" logs -f --tail 100 "${services[$((c-1))]}" || true
+    else
+      warn "нет такого пункта"
+    fi
+  done
 }
