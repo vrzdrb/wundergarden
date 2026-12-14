@@ -1175,6 +1175,14 @@ JAIL_EOF
     done
 }
 
+dns_is_configured() {
+    local dropin="/etc/systemd/resolved.conf.d/10-dns.conf"
+    [[ -s "$dropin" ]] || return 1
+    grep -Eq '^DNS=([0-9]{1,3}\.){3}[0-9]{1,3}([[:space:]]+([0-9]{1,3}\.){3}[0-9]{1,3})*' "$dropin" || return 1
+    systemctl is-active --quiet systemd-resolved || return 1
+    [[ -L /etc/resolv.conf && "$(readlink /etc/resolv.conf)" == "/run/systemd/resolve/resolv.conf" ]] || return 1
+}
+
 setup_dns_netplan() {
     clear
     echo "${c_mag}=== Настройка DNS (netplan + systemd-resolved) ===${c_off}"
@@ -1186,15 +1194,9 @@ setup_dns_netplan() {
         apt-get install -y python3-yaml
     fi
 
-    if ! systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
-        die "systemd-resolved не найден"
-    fi
+    systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1 || die "systemd-resolved не найден"
 
-    local NETPLAN_FILE="/etc/netplan/50-cloud-init.yaml"
-    [[ -f "$NETPLAN_FILE" ]] || { warn "Не найден $NETPLAN_FILE"; read -rp "Нажмите Enter для продолжения " _ || true; return 1; }
-
-    local DNS_SERVERS=(1.1.1.1 9.9.9.9 8.8.8.8)
-    local SEARCH_DOMAINS=(netgrid.host)
+    local NETPLAN_DIR="/etc/netplan"
     local RESOLVED_DROPIN_DIR="/etc/systemd/resolved.conf.d"
     local RESOLVED_DROPIN="${RESOLVED_DROPIN_DIR}/10-dns.conf"
     local CLOUD_INIT_NET_DISABLE="/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
@@ -1203,12 +1205,13 @@ setup_dns_netplan() {
     local BACKUP_DONE=0
     local NETPLAN_CHANGED=0
     local RESOLVED_CHANGED=0
+    local DNS_SERVERS=(1.1.1.1 9.9.9.9 8.8.8.8)
 
     backup() {
         if [[ $BACKUP_DONE -eq 1 ]]; then return 0; fi
         log "Бэкап в $BACKUP_DIR"
-        mkdir -p "$BACKUP_DIR"
-        cp -a /etc/netplan "$BACKUP_DIR/netplan"
+        mkdir -p "$BACKUP_DIR/netplan"
+        cp -a "$NETPLAN_DIR/." "$BACKUP_DIR/netplan/"
         [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]] && cp -a /etc/resolv.conf "$BACKUP_DIR/resolv.conf"
         [[ -d "$RESOLVED_DROPIN_DIR" ]] && cp -a "$RESOLVED_DROPIN_DIR" "$BACKUP_DIR/resolved.conf.d"
         [[ -f "$CLOUD_INIT_NET_DISABLE" ]] && cp -a "$CLOUD_INIT_NET_DISABLE" "$BACKUP_DIR/99-disable-network-config.cfg"
@@ -1220,123 +1223,121 @@ DNS=${DNS_SERVERS[*]}
 LLMNR=no
 MulticastDNS=no"
 
+    local TMP_NETPLAN_DIR; TMP_NETPLAN_DIR=$(mktemp -d)
+    local RESULT
+    RESULT=$(python3 - "$NETPLAN_DIR" "$TMP_NETPLAN_DIR" "${DNS_SERVERS[*]}" <<'PY'
+import sys, copy, pathlib, yaml
+src_dir, out_dir, dns = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3].split()
+files = sorted([*src_dir.glob('*.yaml'), *src_dir.glob('*.yml')])
+if not files:
+    raise SystemExit('В /etc/netplan не найдено YAML-конфигураций')
+changed = []
+for path in files:
+    with path.open(encoding='utf-8') as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        continue
+    orig = copy.deepcopy(data)
+    net = data.get('network') or {}
+    if not isinstance(net, dict):
+        continue
+    for section in ('ethernets', 'bonds', 'bridges', 'vlans'):
+        devices = net.get(section) or {}
+        if not isinstance(devices, dict):
+            continue
+        for cfg in devices.values():
+            if not isinstance(cfg, dict):
+                continue
+            ns = cfg.get('nameservers')
+            if not isinstance(ns, dict):
+                ns = {}
+            ns['addresses'] = list(dns)
+            # Не задаём search domains: для системного DNS они не требуются.
+            ns.pop('search', None)
+            cfg['nameservers'] = ns
+    if data != orig:
+        out = pathlib.Path(out_dir) / path.name
+        with out.open('w', encoding='utf-8') as f:
+            yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        changed.append(path.name)
+print('\n'.join(changed) if changed else 'UNCHANGED')
+PY
+)
+
+    if [[ "$RESULT" != "UNCHANGED" ]]; then
+        backup
+        while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            local MODE; MODE=$(stat -c '%a' "$NETPLAN_DIR/$file")
+            cp "$TMP_NETPLAN_DIR/$file" "$NETPLAN_DIR/$file"
+            chmod "$MODE" "$NETPLAN_DIR/$file"
+            log "Обновлён Netplan: $file"
+        done <<< "$RESULT"
+        NETPLAN_CHANGED=1
+    else
+        skip "Настройки DNS в Netplan уже актуальны"
+    fi
+    rm -rf "$TMP_NETPLAN_DIR"
+
     if [[ -f "$RESOLVED_DROPIN" && "$(cat "$RESOLVED_DROPIN")" == "$DROPIN_CONTENT" ]]; then
         skip "$RESOLVED_DROPIN без изменений"
     else
         backup
-        log "Пишу $RESOLVED_DROPIN"
         mkdir -p "$RESOLVED_DROPIN_DIR"
         printf '%s\n' "$DROPIN_CONTENT" > "$RESOLVED_DROPIN"
         chmod 644 "$RESOLVED_DROPIN"
         RESOLVED_CHANGED=1
+        log "Записана конфигурация systemd-resolved"
     fi
 
-    local TMP_NETPLAN; TMP_NETPLAN=$(mktemp)
-    local RESULT
-    RESULT=$(python3 - "$NETPLAN_FILE" "$TMP_NETPLAN" "${DNS_SERVERS[*]}" "${SEARCH_DOMAINS[*]}" <<'PY'
-import sys, copy, yaml
-path, out, dns, search = sys.argv[1], sys.argv[2], sys.argv[3].split(), sys.argv[4].split()
-with open(path) as f:
-    data = yaml.safe_load(f)
-orig = copy.deepcopy(data)
-net = data.setdefault("network", {})
-for section in ("ethernets", "bonds", "bridges", "vlans"):
-    for name, cfg in (net.get(section) or {}).items():
-        if not isinstance(cfg, dict):
-            continue
-        if "nameservers" in cfg or "addresses" in cfg:
-            ns = cfg.get("nameservers")
-            if not isinstance(ns, dict):
-                ns = {}
-            cfg["nameservers"] = ns
-            ns["addresses"] = list(dns)
-            cur = ns.get("search") or []
-            if isinstance(cur, str):
-                cur = [cur]
-            merged = list(cur) + [d for d in search if d not in cur]
-            if merged:
-                ns["search"] = merged
-if data == orig:
-    print("UNCHANGED")
-else:
-    with open(out, "w") as f:
-        yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
-    print("CHANGED")
-PY
-)
-
-    if [[ "$RESULT" == "CHANGED" ]]; then
-        backup
-        log "Обновляю $NETPLAN_FILE"
-        local MODE; MODE=$(stat -c '%a' "$NETPLAN_FILE")
-        cp "$TMP_NETPLAN" "$NETPLAN_FILE"
-        chmod "$MODE" "$NETPLAN_FILE"
-        NETPLAN_CHANGED=1
-    else
-        skip "$NETPLAN_FILE без изменений"
-    fi
-    chmod 600 /etc/netplan/*.yaml 2>/dev/null || true
-    rm -f "$TMP_NETPLAN"
-
-    local CI_CONTENT="network: {config: disabled}"
     if [[ -d /etc/cloud/cloud.cfg.d ]]; then
-        if [[ -f "$CLOUD_INIT_NET_DISABLE" && "$(cat "$CLOUD_INIT_NET_DISABLE")" == "$CI_CONTENT" ]]; then
-            skip "cloud-init уже не управляет сетью"
-        else
+        local CI_CONTENT="network: {config: disabled}"
+        if [[ ! -f "$CLOUD_INIT_NET_DISABLE" || "$(cat "$CLOUD_INIT_NET_DISABLE")" != "$CI_CONTENT" ]]; then
             backup
-            log "Отключаю управление сетью в cloud-init"
             printf '%s\n' "$CI_CONTENT" > "$CLOUD_INIT_NET_DISABLE"
+            log "Отключено повторное перезаписывание Netplan со стороны cloud-init"
         fi
     fi
 
-    if [[ -L /etc/resolv.conf && "$(readlink /etc/resolv.conf)" == "$RESOLV_TARGET" ]]; then
-        skip "/etc/resolv.conf уже указывает на $RESOLV_TARGET"
-    else
+    if [[ ! -L /etc/resolv.conf || "$(readlink /etc/resolv.conf)" != "$RESOLV_TARGET" ]]; then
         backup
-        log "Настраиваю /etc/resolv.conf"
         ln -sfn "$RESOLV_TARGET" /etc/resolv.conf
         RESOLVED_CHANGED=1
+        log "Настроен системный /etc/resolv.conf"
     fi
 
     if [[ $NETPLAN_CHANGED -eq 1 ]]; then
-        log "netplan generate"
         if ! netplan generate; then
-            cp -a "$BACKUP_DIR/netplan/." /etc/netplan/
-            warn "netplan generate не прошёл, netplan-файлы восстановлены из $BACKUP_DIR"
+            cp -a "$BACKUP_DIR/netplan/." "$NETPLAN_DIR/"
+            warn "netplan generate завершился с ошибкой; конфигурации Netplan восстановлены из резервной копии"
             read -rp "Нажмите Enter для продолжения " _ || true
             return 1
         fi
-        log "netplan apply"
         netplan apply
         RESOLVED_CHANGED=1
     fi
 
-    if [[ $RESOLVED_CHANGED -eq 1 ]]; then
-        log "Перезапуск systemd-resolved"
-        systemctl enable systemd-resolved >/dev/null 2>&1 || true
+    if [[ $RESOLVED_CHANGED -eq 1 ]] || ! systemctl is-active --quiet systemd-resolved; then
+        systemctl enable systemd-resolved >/dev/null
         systemctl restart systemd-resolved
         sleep 2
-    else
-        skip "Применение не требуется"
     fi
 
     echo ""
-    echo "${c_txt}===== netplan: nameservers =====${c_off}"
-    grep -A8 'nameservers:' "$NETPLAN_FILE" || true
-    echo ""
-    echo "${c_txt}===== /etc/resolv.conf (без комментариев) =====${c_off}"
-    grep -v '^#' /etc/resolv.conf | sed '/^$/d'
-    echo ""
-    echo "${c_txt}===== resolvectl status =====${c_off}"
+    echo "${c_txt}===== systemd-resolved =====${c_off}"
     resolvectl status | grep -E 'Global|Link|Protocols|DNS Servers|DNS Domain' || true
     echo ""
-    echo "${c_txt}===== Порты 5353/5355 (должно быть пусто) =====${c_off}"
-    ss -tulpn | grep -E ':(5353|5355)\b' || echo "OK: LLMNR/mDNS не слушают"
+    echo "${c_txt}===== /etc/resolv.conf =====${c_off}"
+    readlink -f /etc/resolv.conf || true
+    grep '^nameserver' /etc/resolv.conf || true
     echo ""
-    echo "${c_txt}===== Тест резолва =====${c_off}"
-    resolvectl query debian.org || true
-
-    [[ $BACKUP_DONE -eq 1 ]] && log "Бэкап: $BACKUP_DIR" || true
+    echo "${c_txt}===== Проверка DNS-запроса =====${c_off}"
+    if resolvectl query debian.org; then
+        log "DNS настроен: systemd-resolved активен, конфигурация применена, запрос прошёл"
+    else
+        warn "Конфигурация записана, но DNS-запрос не прошёл. Проверьте сеть и доступность DNS-серверов."
+    fi
+    [[ $BACKUP_DONE -eq 1 ]] && log "Резервная копия: $BACKUP_DIR" || true
 }
 
 setup_network_bbr_ipv6_dns() {
@@ -1345,7 +1346,8 @@ setup_network_bbr_ipv6_dns() {
         echo "${c_mag}=== Настройки BBR, IPv6, DNS ===${c_off}"
         echo "${c_txt}BBR: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')${c_off}"
         echo "${c_txt}IPv6: $([ -f /etc/sysctl.d/99-homeserver-ipv6.conf ] && echo 'отключён' || echo 'включён')${c_off}"
-        echo "${c_txt}DNS: $([ -f /etc/systemd/resolved.conf.d/99-homeserver.conf ] && echo 'настроен' || echo 'не настроен')${c_off}"
+        local dns_status="не настроен"; dns_is_configured && dns_status="настроен"
+        echo "${c_txt}DNS: $dns_status${c_off}"
         if [[ -f /etc/resolv.conf ]]; then
             echo "${c_txt}Текущие nameservers:${c_off}"
             grep "^nameserver" /etc/resolv.conf | sed 's/^/  /'
