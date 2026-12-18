@@ -1175,66 +1175,344 @@ JAIL_EOF
     done
 }
 
-dns_is_configured() {
-    local dropin="/etc/systemd/resolved.conf.d/10-dns.conf"
-    [[ -s "$dropin" ]] || return 1
-    grep -Eq '^DNS=([0-9]{1,3}\.){3}[0-9]{1,3}([[:space:]]+([0-9]{1,3}\.){3}[0-9]{1,3})*' "$dropin" || return 1
-    systemctl is-active --quiet systemd-resolved || return 1
-    [[ -L /etc/resolv.conf && "$(readlink /etc/resolv.conf)" == "/run/systemd/resolve/resolv.conf" ]] || return 1
+# ---------- DNS: идемпотентно, с восстановлением сломанной конфигурации ----------
+DNS_SERVERS_DEFAULT="1.1.1.1,9.9.9.9,8.8.8.8"
+DNS_RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/10-dns.conf"
+DNS_RESOLV_TARGET="/run/systemd/resolve/resolv.conf"
+DNS_BACKUP_DIR=""
+DNS_CHANGED=0
+
+dns_pkg_installed() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
 }
 
-setup_dns_netplan() {
-    clear
-    echo "${c_mag}=== Настройка DNS (netplan + systemd-resolved) ===${c_off}"
+# Список через пробел. В .env хранится через запятую: load_env делает source,
+# поэтому пробелы в значении недопустимы.
+dns_servers_list() {
+  local raw="${DNS_SERVERS:-}"
+  if [[ -z "$raw" && -f "$ENV_FILE" ]]; then
+    raw="$(sed -n 's/^DNS_SERVERS=//p' "$ENV_FILE" | tail -n1)"
+  fi
+  raw="${raw%\"}"; raw="${raw#\"}"
+  raw="${raw:-$DNS_SERVERS_DEFAULT}"
+  raw="${raw//,/ }"
+  printf '%s' "$raw" | tr -s ' '
+}
 
-    require_cmd python3 python3
-    require_cmd netplan netplan.io
-    if ! python3 -c 'import yaml' 2>/dev/null; then
-        warn "Нужен python3-yaml"
-        apt-get install -y python3-yaml
+dns_valid_ip() {
+  local ip="$1" o
+  if [[ "$ip" == *:* ]]; then
+    [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]] && return 0 || return 1
+  fi
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  local IFS='.'
+  for o in $ip; do (( 10#$o <= 255 )) || return 1; done
+  return 0
+}
+
+dns_backup_file() {
+  local file="$1"
+  [[ -e "$file" || -L "$file" ]] || return 0
+  if [[ -z "$DNS_BACKUP_DIR" ]]; then
+    DNS_BACKUP_DIR="/root/dns-backup-$(date +%Y%m%d-%H%M%S)"
+    if ! mkdir -p "$DNS_BACKUP_DIR" 2>/dev/null; then
+      DNS_BACKUP_DIR=""; warn "Не удалось создать каталог бэкапа"; return 0
     fi
+    log "Резервная копия: $DNS_BACKUP_DIR"
+  fi
+  local dest="$DNS_BACKUP_DIR$file"
+  mkdir -p "$(dirname "$dest")" 2>/dev/null || return 0
+  cp -a "$file" "$dest" 2>/dev/null || true
+}
 
-    systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1 || die "systemd-resolved не найден"
+# Запись только при отличии содержимого — основа идемпотентности.
+dns_write_file() {
+  local file="$1" content="$2" mode="${3:-644}"
+  if [[ -f "$file" && "$(cat "$file" 2>/dev/null)" == "$content" ]]; then
+    skip "$file — без изменений"; return 0
+  fi
+  dns_backup_file "$file"
+  mkdir -p "$(dirname "$file")"
+  if ! printf '%s\n' "$content" > "$file"; then
+    warn "Не удалось записать $file"; return 1
+  fi
+  chmod "$mode" "$file" 2>/dev/null || true
+  DNS_CHANGED=1
+  log "Записан $file"
+}
 
-    local NETPLAN_DIR="/etc/netplan"
-    local RESOLVED_DROPIN_DIR="/etc/systemd/resolved.conf.d"
-    local RESOLVED_DROPIN="${RESOLVED_DROPIN_DIR}/10-dns.conf"
-    local CLOUD_INIT_NET_DISABLE="/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
-    local RESOLV_TARGET="/run/systemd/resolve/resolv.conf"
-    local BACKUP_DIR="/root/dns-backup-$(date +%Y%m%d-%H%M%S)"
-    local BACKUP_DONE=0
-    local NETPLAN_CHANGED=0
-    local RESOLVED_CHANGED=0
-    local DNS_SERVERS=(1.1.1.1 9.9.9.9 8.8.8.8)
+dns_resolv_writable() {
+  if command -v lsattr >/dev/null 2>&1 && [[ -e /etc/resolv.conf ]]; then
+    if lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+      warn "/etc/resolv.conf помечен immutable — снимаю флаг"
+      chattr -i /etc/resolv.conf 2>/dev/null || warn "Не удалось снять immutable вручную: chattr -i /etc/resolv.conf"
+    fi
+  fi
+  return 0
+}
 
-    backup() {
-        if [[ $BACKUP_DONE -eq 1 ]]; then return 0; fi
-        log "Бэкап в $BACKUP_DIR"
-        mkdir -p "$BACKUP_DIR/netplan"
-        cp -a "$NETPLAN_DIR/." "$BACKUP_DIR/netplan/"
-        [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]] && cp -a /etc/resolv.conf "$BACKUP_DIR/resolv.conf"
-        [[ -d "$RESOLVED_DROPIN_DIR" ]] && cp -a "$RESOLVED_DROPIN_DIR" "$BACKUP_DIR/resolved.conf.d"
-        [[ -f "$CLOUD_INIT_NET_DISABLE" ]] && cp -a "$CLOUD_INIT_NET_DISABLE" "$BACKUP_DIR/99-disable-network-config.cfg"
-        BACKUP_DONE=1
-    }
+dns_probe() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 6 getent hosts deb.debian.org >/dev/null 2>&1
+  else
+    getent hosts deb.debian.org >/dev/null 2>&1
+  fi
+}
 
-    local DROPIN_CONTENT="[Resolve]
-DNS=${DNS_SERVERS[*]}
+dns_write_static_resolv() {
+  local servers content s
+  local -a srv=()
+  servers="$(dns_servers_list)"
+  IFS=' ' read -r -a srv <<< "$servers"
+  (( ${#srv[@]} > 0 )) || srv=(1.1.1.1 9.9.9.9 8.8.8.8)
+  content="# Wundergarden: статический resolv.conf"
+  for s in "${srv[@]}"; do content+=$'\n'"nameserver $s"; done
+  content+=$'\n'"options timeout:2 attempts:2"
+  dns_backup_file /etc/resolv.conf
+  dns_resolv_writable
+  [[ -L /etc/resolv.conf ]] && rm -f /etc/resolv.conf
+  if ! printf '%s\n' "$content" > /etc/resolv.conf; then
+    warn "Не удалось записать /etc/resolv.conf"; return 1
+  fi
+  chmod 644 /etc/resolv.conf 2>/dev/null || true
+  DNS_CHANGED=1
+  log "Записан статический /etc/resolv.conf"
+}
+
+dns_fix_nsswitch() {
+  local f=/etc/nsswitch.conf line
+  [[ -f "$f" ]] || return 0
+  line="$(grep -E '^hosts:' "$f" 2>/dev/null || true)"
+  if [[ -z "$line" ]]; then
+    dns_backup_file "$f"
+    printf 'hosts: files dns\n' >> "$f"
+    log "nsswitch.conf: добавлена строка hosts"
+  elif [[ "$line" != *" dns"* && "$line" != *" resolve"* ]]; then
+    dns_backup_file "$f"
+    sed -i -E 's/^(hosts:.*)$/\1 dns/' "$f"
+    log "nsswitch.conf: в hosts добавлен модуль dns"
+  fi
+  return 0
+}
+
+# Аварийное восстановление: вызывается ДО любого apt-get.
+dns_bootstrap() {
+  dns_fix_nsswitch
+  if dns_probe; then
+    skip "Резолвинг работает — аварийное восстановление не требуется"; return 0
+  fi
+  warn "DNS не работает — ставлю временный статический /etc/resolv.conf"
+  dns_write_static_resolv || return 1
+  if dns_probe; then
+    log "Резолвинг восстановлен временным файлом"; return 0
+  fi
+  warn "Резолвинг всё ещё не работает: проверьте сеть и исходящий UDP/TCP 53"
+  return 1
+}
+
+dns_apt_install() {
+  local pkg="$1"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq >/dev/null 2>&1 || warn "apt-get update завершился с ошибкой"
+  if apt-get install -y -qq "$pkg" >/dev/null 2>&1; then return 0; fi
+  warn "Не удалось установить $pkg — dpkg --configure -a и повтор"
+  dpkg --configure -a >/dev/null 2>&1 || true
+  apt-get install -y -qq "$pkg" >/dev/null 2>&1
+}
+
+# Удаление с показом плана apt — защита от сноса метапакетов.
+dns_apt_remove() {
+  (( $# > 0 )) || return 0
+  local IFS=' '
+  local sim
+  sim="$(apt-get -s remove -y "$@" 2>/dev/null | awk '/^Remv/ {print "  " $2}' || true)"
+  warn "Будут удалены пакеты:"
+  printf '%s\n' "${sim:-  $*}"
+  ask_yn "Продолжить?" || return 1
+  dns_backup_file /etc/resolv.conf
+  if ! DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq "$@" >/dev/null 2>&1; then
+    warn "apt-get remove завершился с ошибкой"; return 1
+  fi
+  log "Удалены: $*"
+}
+
+dns_have_resolved_unit() {
+  systemctl cat systemd-resolved.service >/dev/null 2>&1 && return 0
+  [[ -f /lib/systemd/system/systemd-resolved.service || \
+     -f /usr/lib/systemd/system/systemd-resolved.service ]]
+}
+
+dns_resolved_active() { systemctl is-active --quiet systemd-resolved 2>/dev/null; }
+
+# Кто владеет resolvconf: resolved | openresolv | resolvconf | unknown | none
+dns_resolvconf_flavour() {
+  local bin real
+  bin="$(command -v resolvconf 2>/dev/null || true)"
+  if [[ -z "$bin" ]]; then printf 'none'; return 0; fi
+  real="$(readlink -f "$bin" 2>/dev/null || printf '%s' "$bin")"
+  case "$real" in *resolvectl) printf 'resolved'; return 0 ;; esac
+  if dns_pkg_installed openresolv || grep -qs 'openresolv' "$real"; then
+    printf 'openresolv'; return 0
+  fi
+  if dns_pkg_installed resolvconf; then printf 'resolvconf'; return 0; fi
+  printf 'unknown'
+}
+
+dns_stack() {
+  local fl
+  fl="$(dns_resolvconf_flavour)"
+  if dns_resolved_active; then printf 'resolved'; return 0; fi
+  case "$fl" in openresolv|resolvconf) printf '%s' "$fl"; return 0 ;; esac
+  if dns_have_resolved_unit; then printf 'resolved'; return 0; fi
+  printf 'none'
+}
+
+dns_is_configured() {
+  local servers first fl
+  servers="$(dns_servers_list)"
+  first="${servers%% *}"
+  [[ -s /etc/resolv.conf ]] || return 1          # битый симлинк / пустой файл
+  if dns_resolved_active; then
+    [[ -s "$DNS_RESOLVED_DROPIN" ]] || return 1
+    grep -Fxq "DNS=$servers" "$DNS_RESOLVED_DROPIN" || return 1
+    [[ -L /etc/resolv.conf && "$(readlink /etc/resolv.conf)" == "$DNS_RESOLV_TARGET" ]] || return 1
+    return 0
+  fi
+  fl="$(dns_resolvconf_flavour)"
+  case "$fl" in
+    openresolv|unknown)
+      grep -Fq 'BEGIN wundergarden dns' /etc/resolvconf.conf 2>/dev/null || return 1 ;;
+    resolvconf)
+      grep -Fq "nameserver $first" /etc/resolvconf/resolv.conf.d/head 2>/dev/null || return 1 ;;
+  esac
+  grep -Fq "nameserver $first" /etc/resolv.conf 2>/dev/null
+}
+
+dns_apply_resolved() {
+  local servers
+  servers="$(dns_servers_list)"
+  DNS_CHANGED=0
+  # Domains=~. заставляет resolved слать все запросы на глобальные серверы,
+  # игнорируя DNS, полученные по DHCP на интерфейсе.
+  dns_write_file "$DNS_RESOLVED_DROPIN" "[Resolve]
+DNS=$servers
+Domains=~.
 LLMNR=no
-MulticastDNS=no"
+MulticastDNS=no" 644 || return 1
 
-    local TMP_NETPLAN_DIR; TMP_NETPLAN_DIR=$(mktemp -d)
-    local RESULT
-    RESULT=$(python3 - "$NETPLAN_DIR" "$TMP_NETPLAN_DIR" "${DNS_SERVERS[*]}" <<'PY'
+  if ! systemctl is-enabled --quiet systemd-resolved 2>/dev/null; then
+    systemctl unmask systemd-resolved >/dev/null 2>&1 || true
+    systemctl enable systemd-resolved >/dev/null 2>&1 \
+      || warn "Не удалось включить автозапуск systemd-resolved"
+  fi
+  if [[ $DNS_CHANGED -eq 1 ]] || ! dns_resolved_active; then
+    if ! systemctl restart systemd-resolved 2>/dev/null; then
+      warn "systemd-resolved не запустился: journalctl -u systemd-resolved -n 30"
+      return 1
+    fi
+    sleep 1
+    log "systemd-resolved перезапущен"
+  else
+    skip "systemd-resolved уже работает с актуальной конфигурацией"
+  fi
+
+  if [[ ! -s "$DNS_RESOLV_TARGET" ]]; then
+    warn "Нет $DNS_RESOLV_TARGET — resolved не сформировал список серверов"
+    return 1
+  fi
+  if [[ -L /etc/resolv.conf && "$(readlink /etc/resolv.conf)" == "$DNS_RESOLV_TARGET" ]]; then
+    skip "/etc/resolv.conf — без изменений"
+  else
+    dns_backup_file /etc/resolv.conf
+    dns_resolv_writable
+    rm -f /etc/resolv.conf 2>/dev/null || true
+    if ! ln -s "$DNS_RESOLV_TARGET" /etc/resolv.conf; then
+      warn "Не удалось создать симлинк /etc/resolv.conf"; return 1
+    fi
+    DNS_CHANGED=1
+    log "/etc/resolv.conf -> $DNS_RESOLV_TARGET"
+  fi
+  return 0
+}
+
+dns_apply_resolvconf() {
+  local fl style servers
+  fl="$(dns_resolvconf_flavour)"
+  if [[ "$fl" == "none" || "$fl" == "resolved" ]]; then
+    warn "resolvconf (openresolv) не найден"; return 1
+  fi
+  servers="$(dns_servers_list)"
+  DNS_CHANGED=0
+  style="openresolv"
+  if [[ "$fl" == "resolvconf" ]]; then
+    style="debian"
+  elif [[ "$fl" == "unknown" && ! -f /etc/resolvconf.conf && -d /etc/resolvconf/resolv.conf.d ]]; then
+    style="debian"
+  fi
+
+  if [[ "$style" == "debian" ]]; then
+    local head="/etc/resolvconf/resolv.conf.d/head" content s
+    local -a srv=()
+    IFS=' ' read -r -a srv <<< "$servers"
+    content="# Wundergarden DNS"
+    for s in "${srv[@]}"; do content+=$'\n'"nameserver $s"; done
+    dns_write_file "$head" "$content" 644 || return 1
+  else
+    # Идемпотентный merge: свой блок перезаписываем, остальное сохраняем.
+    local conf="/etc/resolvconf.conf" base="" content block
+    if [[ -f "$conf" ]]; then
+      base="$(sed -e '/^# BEGIN wundergarden dns$/,/^# END wundergarden dns$/d' \
+                  -e '/^[[:space:]]*name_servers=/d' \
+                  -e '/^[[:space:]]*resolv_conf_local_only=/d' "$conf")"
+    fi
+    block="# BEGIN wundergarden dns
+name_servers=\"$servers\"
+resolv_conf_local_only=\"YES\"
+# END wundergarden dns"
+    content="$block"
+    [[ -n "$base" ]] && content="$base"$'\n'"$block"
+    dns_write_file "$conf" "$content" 644 || return 1
+  fi
+
+  # Симлинк от resolved мешает: resolvconf пишет обычный файл.
+  if [[ -L /etc/resolv.conf && "$(readlink /etc/resolv.conf)" == /run/systemd/resolve/* ]]; then
+    dns_backup_file /etc/resolv.conf
+    dns_resolv_writable
+    rm -f /etc/resolv.conf
+    DNS_CHANGED=1
+  fi
+  dns_resolv_writable
+  if ! resolvconf -u 2>/dev/null; then
+    warn "resolvconf -u завершился с ошибкой — перехожу на статический resolv.conf"
+    dns_write_static_resolv || return 1
+  fi
+  if ! grep -Fq "nameserver ${servers%% *}" /etc/resolv.conf 2>/dev/null; then
+    warn "В /etc/resolv.conf нет ожидаемых серверов — вероятно, его перезаписывает DHCP"
+  fi
+  return 0
+}
+
+# Netplan применяется ТОЛЬКО если он реально используется (на Debian его нет).
+dns_apply_netplan() {
+  command -v netplan >/dev/null 2>&1 || { skip "Netplan не установлен — пропуск"; return 0; }
+  local -a files=()
+  shopt -s nullglob; files=(/etc/netplan/*.yaml /etc/netplan/*.yml); shopt -u nullglob
+  (( ${#files[@]} > 0 )) || { skip "Netplan: конфигурации не найдены — пропуск"; return 0; }
+  command -v python3 >/dev/null 2>&1 || { warn "Netplan: нет python3 — пропуск"; return 0; }
+  if ! python3 -c 'import yaml' 2>/dev/null; then
+    dns_apt_install python3-yaml || { warn "Netplan: нет python3-yaml — пропуск"; return 0; }
+  fi
+
+  local servers tmp result f mode
+  servers="$(dns_servers_list)"
+  tmp="$(mktemp -d)" || return 0
+  if ! result="$(python3 - /etc/netplan "$tmp" "$servers" <<'PY'
 import sys, copy, pathlib, yaml
-src_dir, out_dir, dns = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3].split()
-files = sorted([*src_dir.glob('*.yaml'), *src_dir.glob('*.yml')])
-if not files:
-    raise SystemExit('В /etc/netplan не найдено YAML-конфигураций')
+src, out, dns = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3].split()
 changed = []
-for path in files:
-    with path.open(encoding='utf-8') as f:
-        data = yaml.safe_load(f)
+for path in sorted([*src.glob('*.yaml'), *src.glob('*.yml')]):
+    with path.open(encoding='utf-8') as fh:
+        data = yaml.safe_load(fh)
     if not isinstance(data, dict):
         continue
     orig = copy.deepcopy(data)
@@ -1252,93 +1530,225 @@ for path in files:
             if not isinstance(ns, dict):
                 ns = {}
             ns['addresses'] = list(dns)
-            # Не задаём search domains: для системного DNS они не требуются.
             ns.pop('search', None)
             cfg['nameservers'] = ns
     if data != orig:
-        out = pathlib.Path(out_dir) / path.name
-        with out.open('w', encoding='utf-8') as f:
-            yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        with (out / path.name).open('w', encoding='utf-8') as fh:
+            yaml.safe_dump(data, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
         changed.append(path.name)
 print('\n'.join(changed) if changed else 'UNCHANGED')
 PY
-)
+  )"; then
+    warn "Netplan: не удалось разобрать конфигурацию — пропуск"
+    rm -rf "$tmp"; return 0
+  fi
 
-    if [[ "$RESULT" != "UNCHANGED" ]]; then
-        backup
-        while IFS= read -r file; do
-            [[ -n "$file" ]] || continue
-            local MODE; MODE=$(stat -c '%a' "$NETPLAN_DIR/$file")
-            cp "$TMP_NETPLAN_DIR/$file" "$NETPLAN_DIR/$file"
-            chmod "$MODE" "$NETPLAN_DIR/$file"
-            log "Обновлён Netplan: $file"
-        done <<< "$RESULT"
-        NETPLAN_CHANGED=1
+  if [[ "$result" == "UNCHANGED" ]]; then
+    skip "Netplan: настройки DNS уже актуальны"; rm -rf "$tmp"; return 0
+  fi
+
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    dns_backup_file "/etc/netplan/$f"
+    mode="$(stat -c '%a' "/etc/netplan/$f" 2>/dev/null || echo 600)"
+    if cp "$tmp/$f" "/etc/netplan/$f"; then
+      chmod "$mode" "/etc/netplan/$f" 2>/dev/null || true
+      log "Netplan: обновлён $f"
     else
-        skip "Настройки DNS в Netplan уже актуальны"
+      warn "Netplan: не удалось записать $f"
     fi
-    rm -rf "$TMP_NETPLAN_DIR"
+  done <<< "$result"
+  rm -rf "$tmp"
 
-    if [[ -f "$RESOLVED_DROPIN" && "$(cat "$RESOLVED_DROPIN")" == "$DROPIN_CONTENT" ]]; then
-        skip "$RESOLVED_DROPIN без изменений"
-    else
-        backup
-        mkdir -p "$RESOLVED_DROPIN_DIR"
-        printf '%s\n' "$DROPIN_CONTENT" > "$RESOLVED_DROPIN"
-        chmod 644 "$RESOLVED_DROPIN"
-        RESOLVED_CHANGED=1
-        log "Записана конфигурация systemd-resolved"
+  if ! netplan generate >/dev/null 2>&1; then
+    warn "netplan generate: ошибка, откат конфигураций"
+    if [[ -n "$DNS_BACKUP_DIR" && -d "$DNS_BACKUP_DIR/etc/netplan" ]]; then
+      cp -a "$DNS_BACKUP_DIR/etc/netplan/." /etc/netplan/ || true
+      netplan generate >/dev/null 2>&1 || true
     fi
-
-    if [[ -d /etc/cloud/cloud.cfg.d ]]; then
-        local CI_CONTENT="network: {config: disabled}"
-        if [[ ! -f "$CLOUD_INIT_NET_DISABLE" || "$(cat "$CLOUD_INIT_NET_DISABLE")" != "$CI_CONTENT" ]]; then
-            backup
-            printf '%s\n' "$CI_CONTENT" > "$CLOUD_INIT_NET_DISABLE"
-            log "Отключено повторное перезаписывание Netplan со стороны cloud-init"
-        fi
-    fi
-
-    if [[ ! -L /etc/resolv.conf || "$(readlink /etc/resolv.conf)" != "$RESOLV_TARGET" ]]; then
-        backup
-        ln -sfn "$RESOLV_TARGET" /etc/resolv.conf
-        RESOLVED_CHANGED=1
-        log "Настроен системный /etc/resolv.conf"
-    fi
-
-    if [[ $NETPLAN_CHANGED -eq 1 ]]; then
-        if ! netplan generate; then
-            cp -a "$BACKUP_DIR/netplan/." "$NETPLAN_DIR/"
-            warn "netplan generate завершился с ошибкой; конфигурации Netplan восстановлены из резервной копии"
-            read -rp "Нажмите Enter для продолжения " _ || true
-            return 1
-        fi
-        netplan apply
-        RESOLVED_CHANGED=1
-    fi
-
-    if [[ $RESOLVED_CHANGED -eq 1 ]] || ! systemctl is-active --quiet systemd-resolved; then
-        systemctl enable systemd-resolved >/dev/null
-        systemctl restart systemd-resolved
-        sleep 2
-    fi
-
-    echo ""
-    echo "${c_txt}===== systemd-resolved =====${c_off}"
-    resolvectl status | grep -E 'Global|Link|Protocols|DNS Servers|DNS Domain' || true
-    echo ""
-    echo "${c_txt}===== /etc/resolv.conf =====${c_off}"
-    readlink -f /etc/resolv.conf || true
-    grep '^nameserver' /etc/resolv.conf || true
-    echo ""
-    echo "${c_txt}===== Проверка DNS-запроса =====${c_off}"
-    if resolvectl query debian.org; then
-        log "DNS настроен: systemd-resolved активен, конфигурация применена, запрос прошёл"
-    else
-        warn "Конфигурация записана, но DNS-запрос не прошёл. Проверьте сеть и доступность DNS-серверов."
-    fi
-    [[ $BACKUP_DONE -eq 1 ]] && log "Резервная копия: $BACKUP_DIR" || true
+    return 0
+  fi
+  netplan apply >/dev/null 2>&1 || warn "netplan apply завершился с ошибкой"
+  return 0
 }
+
+dns_remove_resolvconf_pkgs() {
+  local -a pkgs=()
+  dns_pkg_installed openresolv && pkgs+=(openresolv)
+  dns_pkg_installed resolvconf && pkgs+=(resolvconf)
+  (( ${#pkgs[@]} > 0 )) || return 0
+  dns_apt_remove "${pkgs[@]}"
+}
+
+dns_switch_resolved() {
+  dns_bootstrap || true
+  if dns_have_resolved_unit; then
+    skip "systemd-resolved уже установлен"
+  else
+    log "systemd-resolved не найден — устанавливаю"
+    if ! dns_apt_install systemd-resolved; then
+      warn "Установка не удалась: вероятен конфликт /usr/sbin/resolvconf с openresolv/resolvconf"
+      dns_remove_resolvconf_pkgs || return 1
+      dns_apt_install systemd-resolved || { warn "Повторная установка не удалась"; return 1; }
+    fi
+    dns_have_resolved_unit || { warn "systemd-resolved недоступен после установки"; return 1; }
+    log "systemd-resolved установлен"
+  fi
+  if dns_pkg_installed openresolv || dns_pkg_installed resolvconf; then
+    warn "openresolv/resolvconf параллельно управляет /etc/resolv.conf"
+    dns_remove_resolvconf_pkgs || warn "Оставляю openresolv: возможны конфликты за /etc/resolv.conf"
+  fi
+  dns_apply_resolved || return 1
+  dns_apply_netplan || true
+  dns_report
+}
+
+dns_switch_openresolv() {
+  dns_bootstrap || true
+  local fl
+  fl="$(dns_resolvconf_flavour)"
+  if [[ "$fl" != "openresolv" ]]; then
+    log "Устанавливаю openresolv"
+    if ! dns_apt_install openresolv; then
+      warn "Установка не удалась (вероятен конфликт с systemd-resolved/resolvconf)"
+      local -a pkgs=()
+      dns_pkg_installed systemd-resolved && pkgs+=(systemd-resolved)
+      dns_pkg_installed resolvconf && pkgs+=(resolvconf)
+      if (( ${#pkgs[@]} > 0 )); then dns_apt_remove "${pkgs[@]}" || return 1; fi
+      dns_apt_install openresolv || { warn "Повторная установка openresolv не удалась"; return 1; }
+    fi
+  else
+    skip "openresolv уже установлен"
+  fi
+  if dns_resolved_active; then
+    warn "systemd-resolved активен и конфликтует за /etc/resolv.conf"
+    if ask_yn "Отключить systemd-resolved?"; then
+      systemctl disable --now systemd-resolved >/dev/null 2>&1 \
+        || warn "Не удалось отключить systemd-resolved"
+    fi
+  fi
+  dns_apply_resolvconf || return 1
+  dns_report
+}
+
+dns_auto() {
+  dns_bootstrap || true
+  local st
+  st="$(dns_stack)"
+  case "$st" in
+    resolved)
+      dns_apply_resolved || return 1
+      dns_apply_netplan || true ;;
+    openresolv|resolvconf)
+      dns_apply_resolvconf || return 1 ;;
+    none)
+      warn "Менеджер DNS не обнаружен (ни systemd-resolved, ни openresolv)"
+      if ask_yn "Установить systemd-resolved?"; then
+        dns_switch_resolved || return 1
+        return 0
+      fi
+      warn "DHCP-клиент может перезаписать статический файл"
+      dns_write_static_resolv || return 1 ;;
+  esac
+  dns_report
+}
+
+dns_edit_servers() {
+  local cur ans s norm=""
+  local -a srv=()
+  cur="$(dns_servers_list)"
+  ans="$(ask "DNS-серверы через пробел или запятую" "$cur")"
+  IFS=' ' read -r -a srv <<< "${ans//,/ }"
+  (( ${#srv[@]} > 0 )) || { warn "Пустой список"; return 1; }
+  for s in "${srv[@]}"; do
+    dns_valid_ip "$s" || { warn "Некорректный адрес: $s"; return 1; }
+    norm+="${norm:+,}$s"
+  done
+  (( ${#srv[@]} <= 3 )) || warn "glibc использует не более 3 nameserver из /etc/resolv.conf"
+  DNS_SERVERS="$norm"
+  update_env DNS_SERVERS "$norm"
+  log "Сохранено: ${norm//,/ }"
+  skip "Примените: пункт 1"
+}
+
+dns_report() {
+  local servers first
+  servers="$(dns_servers_list)"
+  first="${servers%% *}"
+  echo
+  echo "${c_txt}===== Стек DNS: $(dns_stack) =====${c_off}"
+  echo "${c_txt}===== /etc/resolv.conf =====${c_off}"
+  if [[ -L /etc/resolv.conf ]]; then
+    echo "  симлинк -> $(readlink /etc/resolv.conf)"
+    [[ -e /etc/resolv.conf ]] || warn "Симлинк битый: цель отсутствует"
+  fi
+  if [[ -s /etc/resolv.conf ]]; then
+    grep -E '^(nameserver|search|options)' /etc/resolv.conf | sed 's/^/  /' || true
+  else
+    warn "/etc/resolv.conf пуст или отсутствует"
+  fi
+  if dns_resolved_active && command -v resolvectl >/dev/null 2>&1; then
+    echo "${c_txt}===== resolvectl status =====${c_off}"
+    resolvectl status 2>/dev/null | grep -E 'Global|Link |DNS Servers|DNS Domain|Current DNS|Protocols' || true
+  fi
+  if dns_resolved_active || grep -Fq "nameserver $first" /etc/resolv.conf 2>/dev/null; then
+    log "Ожидаемые DNS-серверы присутствуют в конфигурации"
+  else
+    warn "В /etc/resolv.conf нет $first — файл мог быть перезаписан другим менеджером"
+  fi
+  echo "${c_txt}===== Проверка резолвинга =====${c_off}"
+  if dns_probe; then
+    log "getent hosts deb.debian.org — OK"
+  else
+    warn "getent hosts deb.debian.org — не удалось (сеть, фаервол, доступность DNS)"
+  fi
+  [[ -n "$DNS_BACKUP_DIR" ]] && log "Резервная копия: $DNS_BACKUP_DIR"
+  return 0
+}
+
+setup_dns() {
+  DNS_BACKUP_DIR=""
+  while true; do
+    clear
+    local st label configured
+    st="$(dns_stack)"
+    case "$st" in
+      resolved)   label="systemd-resolved" ;;
+      openresolv) label="openresolv" ;;
+      resolvconf) label="resolvconf (Debian)" ;;
+      *)          label="не обнаружен" ;;
+    esac
+    configured="не настроен"; dns_is_configured && configured="настроен"
+    echo "${c_mag}=== Настройки DNS ===${c_off}"
+    echo "${c_txt}Стек: $label${c_off}"
+    echo "${c_txt}Серверы: $(dns_servers_list)${c_off}"
+    echo "${c_txt}Статус: $configured${c_off}"
+    echo
+    echo "${c_txt}1. Настроить автоматически (текущий стек)${c_off}"
+    echo "${c_txt}2. Перейти на systemd-resolved (установить при отсутствии)${c_off}"
+    echo "${c_txt}3. Перейти на openresolv (установить при отсутствии)${c_off}"
+    echo "${c_txt}4. Изменить список DNS-серверов${c_off}"
+    echo "${c_txt}5. Починить резолвинг (временный статический resolv.conf)${c_off}"
+    echo "${c_txt}6. Применить DNS в Netplan (если используется)${c_off}"
+    echo "${c_txt}7. Диагностика DNS${c_off}"
+    echo "${c_txt}0. Назад${c_off}"
+    local c; read -rp "Номер: " c || true
+    case "$c" in
+      1) dns_auto || true;            read -rp "Enter — продолжить " _ || true ;;
+      2) dns_switch_resolved || true; read -rp "Enter — продолжить " _ || true ;;
+      3) dns_switch_openresolv || true; read -rp "Enter — продолжить " _ || true ;;
+      4) dns_edit_servers || true;    read -rp "Enter — продолжить " _ || true ;;
+      5) dns_bootstrap || true; dns_report; read -rp "Enter — продолжить " _ || true ;;
+      6) dns_apply_netplan || true;   read -rp "Enter — продолжить " _ || true ;;
+      7) dns_report;                  read -rp "Enter — продолжить " _ || true ;;
+      0) return 0 ;;
+      *) warn "нет такого пункта" ;;
+    esac
+  done
+}
+
+# Совместимость, если старое имя вызывается из других мест.
+setup_dns_netplan() { setup_dns || true; }
 
 setup_network_bbr_ipv6_dns() {
     while true; do
@@ -1377,7 +1787,7 @@ setup_network_bbr_ipv6_dns() {
                 fi
                 read -rp "Enter — продолжить " _ || true ;;
             3)
-                setup_dns_netplan
+                setup_dns || true
                 read -rp "Enter — продолжить " _ || true ;;
             0) return 0 ;;
             *) warn "нет такого пункта" ;;
