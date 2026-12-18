@@ -68,12 +68,7 @@ SUM
     # --- Применение настроек ---
     update_env MUMBLE_SUPERUSER_PASSWORD "$superuser_password"
     update_env MUMBLE_SERVER_PASSWORD    "$server_password"
-    # Прямая запись: has_forbidden отклоняет пробелы в значениях
-    if grep -q "^MUMBLE_WELCOMETEXT=" "$ENV_FILE" 2>/dev/null; then
-        sed -i "s|^MUMBLE_WELCOMETEXT=.*|MUMBLE_WELCOMETEXT=$welcome_text|" "$ENV_FILE"
-    else
-        echo "MUMBLE_WELCOMETEXT=$welcome_text" >> "$ENV_FILE"
-    fi
+    update_env MUMBLE_WELCOMETEXT "$welcome_text"
     update_env MUMBLE_BANDWIDTH          "$bandwidth"
     update_env MUMBLE_USERS              "$max_users"
     update_env MUMBLE_PROTOCOL           "$protocol_choice"

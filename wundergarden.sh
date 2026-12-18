@@ -93,6 +93,7 @@ _t() {
             SRV12) echo "Unattended upgrades" ;;
             SRV13) echo "Scheduled reboot" ;;
             SRV14) echo "VPS diagnostics" ;;
+            PROMPT_SETTINGS) echo "Number: " ;;
         esac
         return
     fi
@@ -134,6 +135,7 @@ _t() {
         SRV12) echo "Unattended upgrades" ;;
         SRV13) echo "Перезагрузка по расписанию" ;;
         SRV14) echo "Диагностика VPS" ;;
+        PROMPT_SETTINGS) echo "Номер: " ;;
     esac
 }
 
@@ -156,8 +158,8 @@ update_env() {
         die "update_env: небезопасное значение для $1"
     fi
     if grep -q "^$1=" "$ENV_FILE" 2>/dev/null; then
-        sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"
-    else echo "$1=$2" >> "$ENV_FILE"; fi;
+        sed -i "s|^$1=.*|$1='$2'|" "$ENV_FILE"
+    else printf "%s='%s'\n" "$1" "$2" >> "$ENV_FILE"; fi;
 }
 trap 'die "сбой на строке $LINENO"' ERR
 
