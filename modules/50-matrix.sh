@@ -77,6 +77,27 @@ matrix_ask_host() {
   done
 }
 
+remove_matrix() {
+  log "=== Удаление Matrix (continuwuity) + coturn ==="
+  ask_yn "Остановить и удалить контейнеры matrix и coturn? Данные сохранятся" || return 0
+  docker compose -f "$COMPOSE_FILE" stop matrix coturn 2>/dev/null || true
+  docker compose -f "$COMPOSE_FILE" rm -f matrix coturn 2>/dev/null || true
+  rm -f "$NGINX_CONFIG_DIR/conf.d/50-matrix.conf"
+  rm -f "$CONFIG_ROOT/config/nginx/proxy_matrix_nolimit.conf"
+  if declare -F matrix_proxy_apply >/dev/null 2>&1; then
+    matrix_proxy_apply "" || true
+  fi
+  require_cmd ufw ufw
+  ufw delete allow 3478/tcp >/dev/null 2>&1 || true
+  ufw delete allow 3478/udp >/dev/null 2>&1 || true
+  ufw delete allow 5349/tcp >/dev/null 2>&1 || true
+  ufw delete allow 61000:65000/udp >/dev/null 2>&1 || true
+  ufw reload >/dev/null 2>&1 || true
+  reload_nginx
+  log "Контейнеры удалены. Данные сохранены: $DATA_DIR/matrix, $DATA_DIR/matrix-backups, $DATA_DIR/coturn"
+  read -rp "Enter — продолжить " _ || true
+}
+
 install_matrix() {
     ensure_prepared
     check_dependencies
@@ -102,7 +123,7 @@ install_matrix() {
     ufw allow 61000:65000/udp comment "Coturn TURN relay" >/dev/null 2>&1 && log "UFW: relay 61000-65000/udp открыт" || warn "Ошибка UFW"
     ufw reload >/dev/null 2>&1 || true
 
-    local desc="" reg_mode="closed" reg_token="${REGISTRATION_TOKEN:-}" suspend_new="false" \
+    local desc="$(cat "$CONFIG_ROOT/config/matrix/description.txt" 2>/dev/null || true)" reg_mode="closed" reg_token="${REGISTRATION_TOKEN:-}" suspend_new="false" \
           e2ee="true" suffix_mode="flag" suffix_custom="" block_invites="false" \
           auto_join="" ann="false" cache_mode="default" fed="false" online_backup="true" \
           coturn_protocol="udp+tcp"
@@ -120,7 +141,7 @@ install_matrix() {
         cat <<SUM
 
 ${c_mag} --- Настройки continuwuity ---${c_off}
-  ${c_num}1.${c_off} ${c_txt}Описание сервера: ${desc:-—}${c_off}
+  ${c_num}1.${c_off} ${c_txt}Описание (заметка): ${desc:-—}${c_off}
   ${c_num}2.${c_off} ${c_txt}Регистрация: $reg_descr$( [[ "$suspend_new" == true ]] && printf "; новые — заморожены до одобрения" || true )${c_off}
   ${c_num}3.${c_off} ${c_txt}Сквозное шифрование: $(onoff "$e2ee")${c_off}
   ${c_num}4.${c_off} ${c_txt}Суффикс имени новых юзеров: $suffix_descr${c_off}
@@ -134,11 +155,15 @@ ${c_mag} --- Настройки continuwuity ---${c_off}
   ${c_num}12.${c_off} ${c_txt}Логи matrix/coturn${c_off}
   ${c_num}13.${c_off} ${c_txt}Промежуточный прокси (SNI -> 127.0.0.1:порт): ${proxy_port:-выкл}${c_off}
 
-  ${c_num}0.${c_off} ${c_txt}Назад${c_off}
+  ${c_num}14.${c_off} ${c_txt}Установить / Применить${c_off}
+  ${c_num}15.${c_off} ${c_txt}Удалить${c_off}
+  ${c_num}0.${c_off} ${c_txt}Назад (без установки)${c_off}
 SUM
         read -rp "$(_t PROMPT_SETTINGS)" c || true
         case "$c" in
-            1) desc="$(ask "Описание (видно в клиентах; пусто — без описания)" "$desc")" ;;
+            1) desc="$(ask "Описание (локальная заметка; в клиентах НЕ отображается)" "$desc")"
+       mkdir -p "$CONFIG_ROOT/config/matrix"
+       printf "%s\n" "$desc" > "$CONFIG_ROOT/config/matrix/description.txt" ;;
             2)
                 echo "${c_txt} 1) закрыта — только вы сами (первый юзер — админ)${c_off}"
                 echo "${c_txt} 2) по токену — друзья регистрируются по секретному токену${c_off}"
@@ -205,7 +230,9 @@ SUM
         proxy_port="$old_proxy_port"
         warn "порт прокси не изменён — прежнее значение сохранено"
       fi ;;
-            0) break ;;
+            14) break ;;
+    15) remove_matrix ;;
+    0) return 0 ;;
             *) warn "нет такого пункта" ;;
         esac
     done
